@@ -15,8 +15,133 @@
 #include "CTrace.h"
 #include "baseTaskTest.h"
 #include "unity_test_utils_memory.h"
+#include "esp_heap_caps.h"
 
 #define countof(x) (sizeof(x) / sizeof(x[0]))
+
+namespace
+{
+class CShutdownTestTask : public CBaseTask
+{
+  bool mCleanupDone = false;
+
+  void run() override
+  {
+    STaskMessage msg;
+    while (!getMessage(&msg, portMAX_DELAY) || (msg.msgID != MSG_END_TASK))
+    {
+    }
+    // The owner must wait for cleanup, not merely delivery of END or a task state.
+    vTaskDelay(3);
+    mCleanupDone = true;
+  }
+
+public:
+  bool cleanupDone() const { return mCleanupDone; }
+};
+}
+
+TEST_CASE("CBaseTask waitForExit before init", "[task][lifecycle]")
+{
+  CShutdownTestTask task;
+  task.waitForExit();
+  TEST_ASSERT_NULL(task.getTask());
+}
+
+#if (INCLUDE_vTaskDelete == 1)
+namespace
+{
+class CJoinTestTask : public CBaseTask
+{
+  CBaseTask *mTarget;
+
+  void run() override
+  {
+    entered.store(true, std::memory_order_release);
+    mTarget->waitForExit();
+    joined.store(true, std::memory_order_release);
+  }
+
+public:
+  std::atomic<bool> entered{false};
+  std::atomic<bool> joined{false};
+  explicit CJoinTestTask(CBaseTask *target) : mTarget(target) {}
+};
+}
+
+TEST_CASE("CBaseTask waitForExit rejects suspension during run", "[task][lifecycle]")
+{
+  CShutdownTestTask *target = new CShutdownTestTask();
+  target->init("join_target", 4096, 3, 1, 0);
+  TEST_ASSERT_NOT_NULL(target->getTask());
+  vTaskSuspend(target->getTask()); // not the terminal suspension: run() has not returned
+
+  CJoinTestTask *waiter = new CJoinTestTask(target);
+  waiter->init("join_waiter", 4096, 3, 1, configNUMBER_OF_CORES - 1);
+  TEST_ASSERT_NOT_NULL(waiter->getTask());
+  const TickType_t start = xTaskGetTickCount();
+  while (!waiter->entered.load(std::memory_order_acquire) &&
+         ((xTaskGetTickCount() - start) < pdMS_TO_TICKS(1000)))
+    vTaskDelay(1);
+  TEST_ASSERT_TRUE(waiter->entered.load(std::memory_order_acquire));
+  vTaskDelay(3);
+  TEST_ASSERT_FALSE(waiter->joined.load(std::memory_order_acquire));
+
+  vTaskResume(target->getTask());
+  TEST_ASSERT_TRUE(target->sendCmd(MSG_END_TASK, 0, 0, portMAX_DELAY));
+  waiter->waitForExit();
+  TEST_ASSERT_TRUE(waiter->joined.load(std::memory_order_acquire));
+  TEST_ASSERT_TRUE(target->cleanupDone());
+  delete waiter;
+  delete target;
+}
+
+TEST_CASE("CBaseTask graceful shutdown joins all cores", "[task][lifecycle]")
+{
+  // No extra delay after waitForExit(): deletion must already be synchronous,
+  // including internal WithCaps allocations when CONFIG_SPIRAM is enabled.
+  unity_utils_record_free_mem();
+  for (BaseType_t core = 0; core < configNUMBER_OF_CORES; ++core)
+  {
+    for (int iteration = 0; iteration < 8; ++iteration)
+    {
+      CShutdownTestTask *task = new CShutdownTestTask();
+      task->init("shutdown", 4096, 3, 1, core);
+      TEST_ASSERT_NOT_NULL(task->getTask());
+      TEST_ASSERT_TRUE(task->sendCmd(MSG_END_TASK, 0, 0, portMAX_DELAY));
+      task->waitForExit();
+      TEST_ASSERT_TRUE(task->cleanupDone()); // synchronized by waitForExit's acquire
+      TEST_ASSERT_FALSE(task->isRun());
+      TEST_ASSERT_NOT_NULL(task->getTask()); // destructor, not run(), owns the handle
+      TEST_ASSERT_EQUAL_INT(eSuspended, eTaskGetState(task->getTask()));
+      for (BaseType_t currentCore = 0; currentCore < configNUMBER_OF_CORES; ++currentCore)
+        TEST_ASSERT_TRUE(xTaskGetCurrentTaskHandleForCore(currentCore) != task->getTask());
+      delete task;
+    }
+  }
+  unity_utils_evaluate_leaks_direct(0);
+}
+
+#ifdef CONFIG_SPIRAM
+TEST_CASE("CBaseTask graceful shutdown frees PSRAM stack", "[task][lifecycle]")
+{
+  if (heap_caps_get_total_size(MALLOC_CAP_SPIRAM) == 0)
+    TEST_IGNORE_MESSAGE("PSRAM is not available on this target");
+  unity_utils_record_free_mem();
+  for (BaseType_t core = 0; core < configNUMBER_OF_CORES; ++core)
+  {
+    CShutdownTestTask *task = new CShutdownTestTask();
+    task->init("shutdown_psram", 4096, 3, 1, core, true);
+    TEST_ASSERT_NOT_NULL(task->getTask());
+    TEST_ASSERT_TRUE(task->sendCmd(MSG_END_TASK, 0, 0, portMAX_DELAY));
+    task->waitForExit();
+    TEST_ASSERT_TRUE(task->cleanupDone());
+    delete task;
+  }
+  unity_utils_evaluate_leaks_direct(0);
+}
+#endif
+#endif
 
 /// Тест таймера FreeRTOS.
 TEST_CASE("CSoftwareTimer", "[task]")
@@ -146,7 +271,7 @@ TEST_CASE("CBaseTask", "[task]")
   TEST_ASSERT_TRUE(tsk->mFlag);
   msg.msgID = MSG_TERMINATE;
   TEST_ASSERT_TRUE(tsk->sendMessage(&msg, 10));
-  vTaskDelay(pdMS_TO_TICKS(10));
+  tsk->waitForExit();
   delete tsk;
   vTaskDelay(pdMS_TO_TICKS(10));
 

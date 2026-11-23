@@ -16,6 +16,7 @@
 #include "freertos/task.h"
 #include "freertos/queue.h"
 #include "sdkconfig.h"
+#include <atomic>
 #ifdef CONFIG_ESP_TASK_WDT_INIT
 #include "esp_task_wdt.h"
 #endif
@@ -52,6 +53,10 @@ struct STaskMessage
 ///          Derived classes must implement the `run()` method containing the task's main logic.
 class CBaseTask
 {
+private:
+	/// Published after run(), watchdog removal and queue cleanup; not a task-deletion flag.
+	std::atomic<bool> mRunFinished{false};
+
 protected:
 	/// FreeRTOS task handle for this instance.
 	TaskHandle_t mTaskHandle = nullptr;
@@ -107,7 +112,19 @@ public:
 
 	/// Destructor.
 	/// @details Ensures the associated FreeRTOS task and queue are cleaned up if possible.
+	///          For graceful shutdown, waitForExit() must precede derived-object destruction;
+	///          the legacy forced-deletion path does not wait for run() to complete.
 	virtual ~CBaseTask();
+
+	/// Wait for run() and entry-point cleanup to finish, without deleting the task.
+	/// @details Call from the external, serialized owner after requesting shutdown, before
+	///          deleting the derived object. With task deletion enabled, also waits for the
+	///          terminal suspension and switch-out on every core (safe for WithCaps stacks).
+	///          The handle remains valid until the destructor; never resume a finished task.
+	///          Without vTaskDelete, the parked RTOS task/stack cannot be reclaimed, but no
+	///          longer accesses this object. Does not stop producers or callbacks: the owner
+	///          must quiesce them separately. A never-started task needs no wait.
+	void waitForExit();
 
 	/// Send a message to the task from an Interrupt Service Routine (ISR).
 	/// @param[in] msg Pointer to the message to send.

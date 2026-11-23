@@ -18,8 +18,8 @@
 // Static task function that serves as the entry point for the FreeRTOS task.
 // This function is passed to xTaskCreatePinnedToCore and executes the main logic
 // defined in the run() method of the CBaseTask instance.
-// After run() completes, it cleans up the message queue and deletes the task itself
-// (if vTaskDelete is supported).
+// After run() completes, it cleans up the message queue and parks the task.
+// The external owner waits with waitForExit() before deleting the object/task.
 void CBaseTask::vTask(void *pvParameters)
 {
 	CBaseTask *task = (CBaseTask *)pvParameters;
@@ -36,24 +36,47 @@ void CBaseTask::vTask(void *pvParameters)
 #endif
 
 	// Delete the associated message queue after the task logic finishes.
-	vQueueDelete(((CBaseTask *)pvParameters)->mTaskQueue);
-	((CBaseTask *)pvParameters)->mTaskQueue = nullptr;
+	vQueueDelete(task->mTaskQueue);
+	task->mTaskQueue = nullptr;
+	ESP_LOGD(pcTaskGetName(nullptr), "exit");
 
+	// Последнее обращение к объекту: release/acquire с waitForExit() делает
+	// очистку run()/очереди видимой владельцу. Флаг ещё НЕ гарантирует switch-out на SMP.
+	task->mRunFinished.store(true, std::memory_order_release);
 #if (INCLUDE_vTaskDelete == 1)
-	// Не самоудаляемся: vTaskDelete(nullptr) освобождает TCB и стек лишь на
-	// следующем такте idle-задачи (а не синхронно), из-за чего ~CBaseTask()
-	// не может гарантировать, что память уже возвращена в кучу к моменту
-	// своего возврата, и рискует словить гонку с этим отложенным
-	// самоудалением (двойной vTaskDelete одной и той же задачи).
-	// Вместо этого замираем и ждём, пока задачу удалят извне через
-	// vTaskDelete(mTaskHandle) - такое удаление "снаружи" освобождает
-	// TCB и стек синхронно, до возврата из самого вызова.
-	ESP_LOGD(pcTaskGetName(((CBaseTask *)pvParameters)->mTaskHandle), "exit");
+	// Не самоудаляемся: handle принадлежит внешнему владельцу до деструктора.
+	// waitForExit() ждёт не только suspend, но и ухода с каждого ядра, чтобы
+	// удаление извне освободило TCB/стек синхронно, без гонки с idle cleanup.
 	vTaskSuspend(nullptr);
 #else
-	// If task deletion is not supported, the task enters an infinite loop.
+	// Без удаления задач остаётся только RTOS-цикл, не использующий объект.
 	for (;;)
-		vTaskDelay(pdMS_TO_TICKS(1000)); // Delay to prevent excessive CPU usage in the loop.
+		vTaskDelay(pdMS_TO_TICKS(1000));
+#endif
+}
+
+void CBaseTask::waitForExit()
+{
+	const TaskHandle_t handle = mTaskHandle;
+	if (handle == nullptr)
+		return;
+	assert(handle != xTaskGetCurrentTaskHandle());
+
+	while (!mRunFinished.load(std::memory_order_acquire))
+		vTaskDelay(1);
+
+#if (INCLUDE_vTaskDelete == 1)
+	for (;;)
+	{
+		// eSuspended alone is insufficient on SMP: the task can already be
+		// in the suspended list while its core is still switching it out.
+		bool parked = (eTaskGetState(handle) == eSuspended);
+		for (BaseType_t core = 0; parked && (core < configNUMBER_OF_CORES); ++core)
+			parked = (xTaskGetCurrentTaskHandleForCore(core) != handle);
+		if (parked)
+			return;
+		vTaskDelay(1);
+	}
 #endif
 }
 
@@ -69,8 +92,11 @@ CBaseTask::~CBaseTask()
 		if (mTaskQueue != nullptr)
 			vQueueDelete(mTaskQueue);
 
-		// Задача уже приостановлена в vTask() (см. комментарий там) и ждёт
-		// удаления извне. Задачи, созданные через xTaskCreatePinnedToCoreWithCaps()
+		// При штатном shutdown владелец вызвал waitForExit() ДО delete
+		// наследника: задача приостановлена и уже не выполняется ни на одном
+		// ядре. Деструктор сохраняет прежнее принудительное удаление для
+		// остальных callers; оно не заменяет завершение run().
+		// Задачи, созданные через xTaskCreatePinnedToCoreWithCaps()
 		// (см. init(), ветка CONFIG_SPIRAM), используют статическое выделение под
 		// капотом - обычный vTaskDelete() их TCB/стек вообще не освобождает,
 		// нужен именно vTaskDeleteWithCaps() (он сам делает heap_caps_free()/
@@ -95,6 +121,8 @@ void CBaseTask::init(const char *name, unsigned short usStack, UBaseType_t uxPri
 	assert(usStack >= configMINIMAL_STACK_SIZE);
 	assert(std::strlen(name) < configMAX_TASK_NAME_LEN);
 
+	// Reset before creation: the new task can start on another core immediately.
+	mRunFinished.store(false, std::memory_order_relaxed);
 	// Create the FreeRTOS queue for task messages.
 	mTaskQueue = xQueueCreate(queueLength, sizeof(STaskMessage));
 

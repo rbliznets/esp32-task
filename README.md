@@ -69,6 +69,31 @@ Example using both queue and notification:
         }
     }
 
+### Graceful shutdown
+
+The external owner must serialize shutdown and stop message producers/callbacks first.
+Deliver the derived task's shutdown command, wait for `run()` and entry-point cleanup,
+and only then destroy the derived object:
+
+```cpp
+if (!task->sendCmd(MSG_END_TASK, 0, 0, portMAX_DELAY))
+    return; // Do not wait for a command that was not delivered.
+task->waitForExit();
+delete task;
+task = nullptr;
+```
+
+`run()` must handle the command and return. `waitForExit()` does not send it and is not
+callable from the wrapped task itself. It observes cleanup with release/acquire synchronization
+and, when `INCLUDE_vTaskDelete == 1`, waits for terminal suspension **and** switch-out on
+all cores. The task handle stays valid until the destructor, which uses `vTaskDeleteWithCaps()`
+for WithCaps tasks (`CONFIG_SPIRAM`) and `vTaskDelete()` otherwise. Do not resume a finished task.
+Waiting for a null handle deadlocks; observing a null queue or adding a fixed delay is not a join.
+The existing forced-deletion destructor remains available but cannot substitute for graceful
+shutdown before destruction of derived members. With `INCLUDE_vTaskDelete == 0`, the entry point
+no longer accesses the object after completion, but its RTOS task/stack remain allocated.
+`portMAX_DELAY` also assumes the target task can make progress; shutdown has no timeout.
+
 ## Timer Events
 - ***CSoftwareTimer*** - A FreeRTOS timer wrapper.
 - ***CDelayTimer*** - A microsecond timer.
