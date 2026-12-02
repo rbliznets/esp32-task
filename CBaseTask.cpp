@@ -125,22 +125,35 @@ void CBaseTask::init(const char *name, unsigned short usStack, UBaseType_t uxPri
 	mRunFinished.store(false, std::memory_order_relaxed);
 	// Create the FreeRTOS queue for task messages.
 	mTaskQueue = xQueueCreate(queueLength, sizeof(STaskMessage));
+	if (mTaskQueue == nullptr)
+	{
+		ESP_LOGE(name, "Task queue creation failed");
+		return;
+	}
+	BaseType_t created;
 
 #ifdef CONFIG_SPIRAM
 	if (psram)
 	{
 		// Create the FreeRTOS task pinned to the specified core, using PSRAM for the stack.
-		xTaskCreatePinnedToCoreWithCaps(vTask, name, usStack, this, uxPriority, &mTaskHandle, coreID, MALLOC_CAP_SPIRAM);
+		created = xTaskCreatePinnedToCoreWithCaps(vTask, name, usStack, this, uxPriority, &mTaskHandle, coreID, MALLOC_CAP_SPIRAM);
 	}
 	else
 	{
 		// Create the FreeRTOS task pinned to the specified core, using standard heap for the stack.
-		xTaskCreatePinnedToCoreWithCaps(vTask, name, usStack, this, uxPriority, &mTaskHandle, coreID, MALLOC_CAP_INTERNAL);
+		created = xTaskCreatePinnedToCoreWithCaps(vTask, name, usStack, this, uxPriority, &mTaskHandle, coreID, MALLOC_CAP_INTERNAL);
 	}	 
 #else
 	// Create the FreeRTOS task, pin it to the specified core, and store its handle.
-	xTaskCreatePinnedToCore(vTask, name, usStack, this, uxPriority, &mTaskHandle, coreID);
+	created = xTaskCreatePinnedToCore(vTask, name, usStack, this, uxPriority, &mTaskHandle, coreID);
 #endif
+	if (created != pdPASS)
+	{
+		ESP_LOGE(name, "Task creation failed");
+		mTaskHandle = nullptr;
+		vQueueDelete(mTaskQueue);
+		mTaskQueue = nullptr;
+	}
 }
 
 // Sends a message to the end of the task's queue.
