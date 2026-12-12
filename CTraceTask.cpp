@@ -170,379 +170,145 @@ void CTraceTask::run()
 // Prints a uint32_t data array trace message (version 2 - indirect pointer).
 // Interprets the raw data buffer, extracts time, size, pointer to data, and error message string.
 // Outputs the information formatted as decimal numbers.
+namespace
+{
+
+template <typename T, bool Indirect, bool Hex>
+void printTraceArrayImpl(const char *header, char *data, const char *bitsTag, const char *elemFmt)
+{
+	uint32_t size = 0;
+	std::memcpy(&size, &data[8], sizeof(size));
+	const T *pdata = nullptr;
+	const char *strError = nullptr;
+	if constexpr (Indirect)
+	{
+		uintptr_t addr = 0;
+		std::memcpy(&addr, &data[12], sizeof(addr));
+		pdata = reinterpret_cast<const T *>(addr);
+		strError = &data[12 + sizeof(uintptr_t)];
+	}
+	else
+	{
+		pdata = reinterpret_cast<const T *>(&data[12]);
+		strError = &data[12 + (size * sizeof(T))];
+	}
+
+#ifdef CONFIG_DEBUG_TRACE_ESPLOG
+	(void)elemFmt;
+	ESP_LOGI(header, "%s %s(%ld)", bitsTag, strError, static_cast<long>(size));
+	ESP_LOG_BUFFER_HEX(strError, pdata, size * sizeof(T));
+#else
+	(void)bitsTag;
+	std::fputs(header, stdout);
+	std::printf("%s %ld:", strError, static_cast<long>(size));
+	for (uint32_t i = 0; i < size; i++)
+	{
+		std::putchar((i == 0) ? ' ' : ',');
+		if constexpr (Hex)
+			std::printf(elemFmt, static_cast<unsigned int>(pdata[i]));
+		else
+			std::printf(elemFmt, static_cast<int>(pdata[i]));
+	}
+	std::putchar('\n');
+#endif
+}
+
+} // namespace
+
 void CTraceTask::printData32_2(char *data)
 {
-	// Interpret the raw data buffer
-	uint64_t *res = (uint64_t *)data;	   // Time
-	uint32_t *size = (uint32_t *)&data[8]; // Size of the data array
-	// Pointer to the data array is stored as a 32-bit address within the buffer (little-endian assumed)
-	uint32_t *pdata = (uint32_t *)(data[8 + 4] + data[8 + 4 + 1] * 256 + data[8 + 4 + 2] * 256 * 256 + data[8 + 4 + 3] * 256 * 256 * 256);
-	char *strError = &data[8 + 4 + 4]; // Error message string comes after the address
-
-	// Format the header part
-	printHeader(*res);
-
-#ifdef CONFIG_DEBUG_TRACE_ESPLOG
-	// Use ESP-IDF logging
-	ESP_LOGI(m_header, "32 %s(%ld)", strError, (*size)); // Log size and description
-	ESP_LOG_BUFFER_HEX(strError, pdata, (*size) * 4);	 // Log data as hex (note: uses description as tag)
-#else
-	// Use standard printf
-	std::printf(m_header);					 // Print the formatted time header
-	std::printf("%s %ld:", strError, *size); // Print description and size
-	std::printf(" %d", (int)pdata[0]);		 // Print the first element as decimal
-	for (int16_t i = 1; i < *size; i++)		 // Print remaining elements
-	{
-		std::printf(",%d", (int)pdata[i]);
-	}
-	std::printf("\n"); // Print newline
-#endif
+	uint64_t ts = 0;
+	std::memcpy(&ts, data, sizeof(ts));
+	printHeader(ts);
+	printTraceArrayImpl<int32_t, true, false>(m_header, data, "32", "%d");
 }
 
-// Prints a uint32_t data array trace message (version 2 - indirect pointer) in hexadecimal format.
-// Interprets the raw data buffer, extracts time, size, pointer to data, and error message string.
-// Outputs the information formatted as hexadecimal numbers.
 void CTraceTask::printData32h_2(char *data)
 {
-	// Interpret the raw data buffer
-	uint64_t *res = (uint64_t *)data;	   // Time
-	uint32_t *size = (uint32_t *)&data[8]; // Size of the data array
-	// Pointer to the data array is stored as a 32-bit address within the buffer (little-endian assumed)
-	uint32_t *pdata = (uint32_t *)(data[8 + 4] + data[8 + 4 + 1] * 256 + data[8 + 4 + 2] * 256 * 256 + data[8 + 4 + 3] * 256 * 256 * 256);
-	char *strError = &data[8 + 4 + 4]; // Error message string comes after the address
-
-	// Format the header part
-	printHeader(*res);
-
-#ifdef CONFIG_DEBUG_TRACE_ESPLOG
-	// Use ESP-IDF logging
-	ESP_LOGI(m_header, "32 %s(%ld)", strError, (*size)); // Log size and description
-	ESP_LOG_BUFFER_HEX(strError, pdata, (*size) * 4);	 // Log data as hex (note: uses description as tag)
-#else
-	// Use standard printf
-	std::printf(m_header);					 // Print the formatted time header
-	std::printf("%s %ld:", strError, *size); // Print description and size
-	std::printf(" 0x%08x", (int)pdata[0]);	 // Print the first element as 8-digit hex
-	for (int16_t i = 1; i < *size; i++)		 // Print remaining elements
-	{
-		std::printf(",0x%08x", (int)pdata[i]);
-	}
-	std::printf("\n"); // Print newline
-#endif
+	uint64_t ts = 0;
+	std::memcpy(&ts, data, sizeof(ts));
+	printHeader(ts);
+	printTraceArrayImpl<uint32_t, true, true>(m_header, data, "32", "0x%08x");
 }
 
-// Prints a uint32_t data array trace message in hexadecimal format.
-// Interprets the raw data buffer, extracts time, size, data array, and error message string.
-// Outputs the information formatted as hexadecimal numbers.
 void CTraceTask::printData32h(char *data)
 {
-	// Interpret the raw data buffer
-	uint64_t *res = (uint64_t *)data;							  // Time
-	uint32_t *size = (uint32_t *)&data[8];						  // Size of the data array
-	uint32_t *pdata = (uint32_t *)&data[8 + 4];					  // Pointer to the data array within the buffer
-	char *strError = &data[8 + 4 + ((*size) * sizeof(uint32_t))]; // Error message string comes after the data array
-
-	// Format the header part
-	printHeader(*res);
-
-#ifdef CONFIG_DEBUG_TRACE_ESPLOG
-	// Use ESP-IDF logging
-	ESP_LOGI(m_header, "32 %s(%ld)", strError, (*size)); // Log size and description
-	ESP_LOG_BUFFER_HEX(strError, pdata, (*size) * 4);	 // Log data as hex (note: uses description as tag)
-#else
-	// Use standard printf
-	std::printf(m_header);					 // Print the formatted time header
-	std::printf("%s %ld:", strError, *size); // Print description and size
-	std::printf(" 0x%08x", (int)pdata[0]);	 // Print the first element as 8-digit hex
-	for (int16_t i = 1; i < *size; i++)		 // Print remaining elements
-	{
-		std::printf(",0x%08x", (int)pdata[i]);
-	}
-	std::printf("\n"); // Print newline
-#endif
+	uint64_t ts = 0;
+	std::memcpy(&ts, data, sizeof(ts));
+	printHeader(ts);
+	printTraceArrayImpl<uint32_t, false, true>(m_header, data, "32", "0x%08x");
 }
 
-// Prints an int32_t data array trace message in decimal format.
-// Interprets the raw data buffer, extracts time, size, data array, and error message string.
-// Outputs the information formatted as decimal numbers.
 void CTraceTask::printData32(char *data)
 {
-	// Interpret the raw data buffer
-	uint64_t *res = (uint64_t *)data;							  // Time
-	uint32_t *size = (uint32_t *)&data[8];						  // Size of the data array
-	int32_t *pdata = (int32_t *)&data[8 + 4];					  // Pointer to the data array within the buffer
-	char *strError = &data[8 + 4 + ((*size) * sizeof(uint32_t))]; // Error message string comes after the data array
-
-	// Format the header part
-	printHeader(*res);
-
-#ifdef CONFIG_DEBUG_TRACE_ESPLOG
-	// Use ESP-IDF logging
-	ESP_LOGI(m_header, "32 %s(%ld)", strError, (*size)); // Log size and description
-	ESP_LOG_BUFFER_HEX(strError, pdata, (*size) * 4);	 // Log data as hex (note: uses description as tag)
-#else
-	// Use standard printf
-	std::printf(m_header);					 // Print the formatted time header
-	std::printf("%s %ld:", strError, *size); // Print description and size
-	std::printf(" %d", (int)pdata[0]);		 // Print the first element as decimal
-	for (int16_t i = 1; i < *size; i++)		 // Print remaining elements
-	{
-		std::printf(",%d", (int)pdata[i]);
-	}
-	std::printf("\n"); // Print newline
-#endif
+	uint64_t ts = 0;
+	std::memcpy(&ts, data, sizeof(ts));
+	printHeader(ts);
+	printTraceArrayImpl<int32_t, false, false>(m_header, data, "32", "%d");
 }
 
-// Prints a uint16_t data array trace message in hexadecimal format.
-// Interprets the raw data buffer, extracts time, size, data array, and error message string.
-// Outputs the information formatted as hexadecimal numbers.
 void CTraceTask::printData16h(char *data)
 {
-	// Interpret the raw data buffer
-	uint64_t *res = (uint64_t *)data;							  // Time
-	uint32_t *size = (uint32_t *)&data[8];						  // Size of the data array
-	uint16_t *pdata = (uint16_t *)&data[8 + 4];					  // Pointer to the data array within the buffer
-	char *strError = &data[8 + 4 + ((*size) * sizeof(uint16_t))]; // Error message string comes after the data array
-
-	// Format the header part
-	printHeader(*res);
-
-#ifdef CONFIG_DEBUG_TRACE_ESPLOG
-	// Use ESP-IDF logging
-	ESP_LOGI(m_header, "16 %s(%ld)", strError, (*size)); // Log size and description
-	ESP_LOG_BUFFER_HEX(strError, pdata, (*size) * 2);	 // Log data as hex (note: uses description as tag)
-#else
-	// Use standard printf
-	std::printf(m_header);					 // Print the formatted time header
-	std::printf("%s %ld:", strError, *size); // Print description and size
-	std::printf(" 0x%04x", pdata[0]);		 // Print the first element as 4-digit hex
-	for (int16_t i = 1; i < *size; i++)		 // Print remaining elements
-	{
-		std::printf(",0x%04x", pdata[i]);
-	}
-	std::printf("\n"); // Print newline
-#endif
+	uint64_t ts = 0;
+	std::memcpy(&ts, data, sizeof(ts));
+	printHeader(ts);
+	printTraceArrayImpl<uint16_t, false, true>(m_header, data, "16", "0x%04x");
 }
 
-// Prints a uint16_t data array trace message (version 2 - indirect pointer) in hexadecimal format.
-// Interprets the raw data buffer, extracts time, size, pointer to data, and error message string.
-// Outputs the information formatted as hexadecimal numbers.
 void CTraceTask::printData16h_2(char *data)
 {
-	// Interpret the raw data buffer
-	uint64_t *res = (uint64_t *)data;	   // Time
-	uint32_t *size = (uint32_t *)&data[8]; // Size of the data array
-	// Pointer to the data array is stored as a 32-bit address within the buffer (little-endian assumed)
-	uint16_t *pdata = (uint16_t *)(data[8 + 4] + data[8 + 4 + 1] * 256 + data[8 + 4 + 2] * 256 * 256 + data[8 + 4 + 3] * 256 * 256 * 256);
-	char *strError = &data[8 + 4 + 4]; // Error message string comes after the address
-
-	// Format the header part
-	printHeader(*res);
-
-#ifdef CONFIG_DEBUG_TRACE_ESPLOG
-	// Use ESP-IDF logging
-	ESP_LOGI(m_header, "16 %s(%ld)", strError, (*size)); // Log size and description
-	ESP_LOG_BUFFER_HEX(strError, pdata, (*size) * 2);	 // Log data as hex (note: uses description as tag)
-#else
-	// Use standard printf
-	std::printf(m_header);					 // Print the formatted time header
-	std::printf("%s %ld:", strError, *size); // Print description and size
-	std::printf(" 0x%04x", pdata[0]);		 // Print the first element as 4-digit hex
-	for (int16_t i = 1; i < *size; i++)		 // Print remaining elements
-	{
-		std::printf(",0x%04x", pdata[i]);
-	}
-	std::printf("\n"); // Print newline
-#endif
+	uint64_t ts = 0;
+	std::memcpy(&ts, data, sizeof(ts));
+	printHeader(ts);
+	printTraceArrayImpl<uint16_t, true, true>(m_header, data, "16", "0x%04x");
 }
 
-// Prints an int16_t data array trace message in decimal format.
-// Interprets the raw data buffer, extracts time, size, data array, and error message string.
-// Outputs the information formatted as decimal numbers.
 void CTraceTask::printData16(char *data)
 {
-	// Interpret the raw data buffer
-	uint64_t *res = (uint64_t *)data;							  // Time
-	uint32_t *size = (uint32_t *)&data[8];						  // Size of the data array
-	int16_t *pdata = (int16_t *)&data[8 + 4];					  // Pointer to the data array within the buffer
-	char *strError = &data[8 + 4 + ((*size) * sizeof(uint16_t))]; // Error message string comes after the data array
-
-	// Format the header part
-	printHeader(*res);
-
-#ifdef CONFIG_DEBUG_TRACE_ESPLOG
-	// Use ESP-IDF logging
-	ESP_LOGI(m_header, "16 %s(%ld)", strError, (*size)); // Log size and description
-	ESP_LOG_BUFFER_HEX(strError, pdata, (*size) * 2);	 // Log data as hex (note: uses description as tag)
-#else
-	// Use standard printf
-	std::printf(m_header);					 // Print the formatted time header
-	std::printf("%s %ld:", strError, *size); // Print description and size
-	std::printf(" %d", pdata[0]);			 // Print the first element as decimal
-	for (int16_t i = 1; i < *size; i++)		 // Print remaining elements
-	{
-		std::printf(",%d", pdata[i]);
-	}
-	std::printf("\n"); // Print newline
-#endif
+	uint64_t ts = 0;
+	std::memcpy(&ts, data, sizeof(ts));
+	printHeader(ts);
+	printTraceArrayImpl<int16_t, false, false>(m_header, data, "16", "%d");
 }
 
-// Prints an int16_t data array trace message (version 2 - indirect pointer) in decimal format.
-// Interprets the raw data buffer, extracts time, size, pointer to data, and error message string.
-// Outputs the information formatted as decimal numbers.
 void CTraceTask::printData16_2(char *data)
 {
-	// Interpret the raw data buffer
-	uint64_t *res = (uint64_t *)data;	   // Time
-	uint32_t *size = (uint32_t *)&data[8]; // Size of the data array
-	// Pointer to the data array is stored as a 32-bit address within the buffer (little-endian assumed)
-	int16_t *pdata = (int16_t *)(data[8 + 4] + data[8 + 4 + 1] * 256 + data[8 + 4 + 2] * 256 * 256 + data[8 + 4 + 3] * 256 * 256 * 256);
-	char *strError = &data[8 + 4 + 4]; // Error message string comes after the address
-
-	// Format the header part
-	printHeader(*res);
-
-#ifdef CONFIG_DEBUG_TRACE_ESPLOG
-	// Use ESP-IDF logging
-	ESP_LOGI(m_header, "16 %s(%ld)", strError, (*size)); // Log size and description
-	ESP_LOG_BUFFER_HEX(strError, pdata, (*size) * 2);	 // Log data as hex (note: uses description as tag)
-#else
-	// Use standard printf
-	std::printf(m_header);					 // Print the formatted time header
-	std::printf("%s %ld:", strError, *size); // Print description and size
-	std::printf(" %d", pdata[0]);			 // Print the first element as decimal
-	for (int16_t i = 1; i < *size; i++)		 // Print remaining elements
-	{
-		std::printf(",%d", pdata[i]);
-	}
-	std::printf("\n"); // Print newline
-#endif
+	uint64_t ts = 0;
+	std::memcpy(&ts, data, sizeof(ts));
+	printHeader(ts);
+	printTraceArrayImpl<int16_t, true, false>(m_header, data, "16", "%d");
 }
 
-// Prints a uint8_t data array trace message in hexadecimal format.
-// Interprets the raw data buffer, extracts time, size, data array, and error message string.
-// Outputs the information formatted as hexadecimal numbers.
 void CTraceTask::printData8h(char *data)
 {
-	// Interpret the raw data buffer
-	uint64_t *res = (uint64_t *)data;							 // Time
-	uint32_t *size = (uint32_t *)&data[8];						 // Size of the data array
-	uint8_t *pdata = (uint8_t *)&data[8 + 4];					 // Pointer to the data array within the buffer
-	char *strError = &data[8 + 4 + ((*size) * sizeof(uint8_t))]; // Error message string comes after the data array
-
-	// Format the header part
-	printHeader(*res);
-
-#ifdef CONFIG_DEBUG_TRACE_ESPLOG
-	// Use ESP-IDF logging
-	ESP_LOGI(m_header, "8 %s(%ld)", strError, (*size)); // Log size and description
-	ESP_LOG_BUFFER_HEX(strError, pdata, (*size));		// Log data as hex (note: uses description as tag)
-#else
-	// Use standard printf
-	std::printf(m_header);					 // Print the formatted time header
-	std::printf("%s %ld:", strError, *size); // Print description and size
-	std::printf(" 0x%02x", pdata[0]);		 // Print the first element as 2-digit hex
-	for (int16_t i = 1; i < *size; i++)		 // Print remaining elements
-	{
-		std::printf(",0x%02x", pdata[i]);
-	}
-	std::printf("\n"); // Print newline
-#endif
+	uint64_t ts = 0;
+	std::memcpy(&ts, data, sizeof(ts));
+	printHeader(ts);
+	printTraceArrayImpl<uint8_t, false, true>(m_header, data, "8", "0x%02x");
 }
 
-// Prints a uint8_t data array trace message (version 2 - indirect pointer) in hexadecimal format.
-// Interprets the raw data buffer, extracts time, size, pointer to data, and error message string.
-// Outputs the information formatted as hexadecimal numbers.
 void CTraceTask::printData8h_2(char *data)
 {
-	// Interpret the raw data buffer
-	uint64_t *res = (uint64_t *)data;	   // Time
-	uint32_t *size = (uint32_t *)&data[8]; // Size of the data array
-	// Pointer to the data array is stored as a 32-bit address within the buffer (little-endian assumed)
-	uint8_t *pdata = (uint8_t *)(data[8 + 4] + data[8 + 4 + 1] * 256 + data[8 + 4 + 2] * 256 * 256 + data[8 + 4 + 3] * 256 * 256 * 256);
-	char *strError = &data[8 + 4 + 4]; // Error message string comes after the address
-
-	// Format the header part
-	printHeader(*res);
-
-#ifdef CONFIG_DEBUG_TRACE_ESPLOG
-	// Use ESP-IDF logging
-	ESP_LOGI(m_header, "8 %s(%ld)", strError, (*size)); // Log size and description
-	ESP_LOG_BUFFER_HEX(strError, pdata, (*size));		// Log data as hex (note: uses description as tag)
-#else
-	// Use standard printf
-	std::printf(m_header);					 // Print the formatted time header
-	std::printf("%s %ld:", strError, *size); // Print description and size
-	std::printf(" 0x%02x", pdata[0]);		 // Print the first element as 2-digit hex
-	for (int16_t i = 1; i < *size; i++)		 // Print remaining elements
-	{
-		std::printf(",0x%02x", pdata[i]);
-	}
-	std::printf("\n"); // Print newline
-#endif
+	uint64_t ts = 0;
+	std::memcpy(&ts, data, sizeof(ts));
+	printHeader(ts);
+	printTraceArrayImpl<uint8_t, true, true>(m_header, data, "8", "0x%02x");
 }
 
-// Prints an int8_t data array trace message in decimal format.
-// Interprets the raw data buffer, extracts time, size, data array, and error message string.
-// Outputs the information formatted as decimal numbers.
 void CTraceTask::printData8(char *data)
 {
-	// Interpret the raw data buffer
-	uint64_t *res = (uint64_t *)data;							 // Time
-	uint32_t *size = (uint32_t *)&data[8];						 // Size of the data array
-	int8_t *pdata = (int8_t *)&data[8 + 4];						 // Pointer to the data array within the buffer
-	char *strError = &data[8 + 4 + ((*size) * sizeof(uint8_t))]; // Error message string comes after the data array
-
-	// Format the header part
-	printHeader(*res);
-
-#ifdef CONFIG_DEBUG_TRACE_ESPLOG
-	// Use ESP-IDF logging
-	ESP_LOGI(m_header, "8 %s(%ld)", strError, (*size)); // Log size and description
-	ESP_LOG_BUFFER_HEX(strError, pdata, (*size));		// Log data as hex (note: uses description as tag)
-#else
-	// Use standard printf
-	std::printf(m_header);					 // Print the formatted time header
-	std::printf("%s %ld:", strError, *size); // Print description and size
-	std::printf(" %d", pdata[0]);			 // Print the first element as decimal
-	for (int16_t i = 1; i < *size; i++)		 // Print remaining elements
-	{
-		std::printf(",%d", pdata[i]);
-	}
-	std::printf("\n"); // Print newline
-#endif
+	uint64_t ts = 0;
+	std::memcpy(&ts, data, sizeof(ts));
+	printHeader(ts);
+	printTraceArrayImpl<int8_t, false, false>(m_header, data, "8", "%d");
 }
 
-// Prints an int8_t data array trace message (version 2 - indirect pointer) in decimal format.
-// Interprets the raw data buffer, extracts time, size, pointer to data, and error message string.
-// Outputs the information formatted as decimal numbers.
 void CTraceTask::printData8_2(char *data)
 {
-	// Interpret the raw data buffer
-	uint64_t *res = (uint64_t *)data;	   // Time
-	uint32_t *size = (uint32_t *)&data[8]; // Size of the data array
-	// Pointer to the data array is stored as a 32-bit address within the buffer (little-endian assumed)
-	uint8_t *pdata = (uint8_t *)(data[8 + 4] + data[8 + 4 + 1] * 256 + data[8 + 4 + 2] * 256 * 256 + data[8 + 4 + 3] * 256 * 256 * 256);
-	char *strError = &data[8 + 4 + 4]; // Error message string comes after the address
-
-	// Format the header part
-	printHeader(*res);
-
-#ifdef CONFIG_DEBUG_TRACE_ESPLOG
-	// Use ESP-IDF logging
-	ESP_LOGI(m_header, "8 %s(%ld)", strError, (*size)); // Log size and description
-	ESP_LOG_BUFFER_HEX(strError, pdata, (*size));		// Log data as hex (note: uses description as tag)
-#else
-	// Use standard printf
-	std::printf(m_header);					 // Print the formatted time header
-	std::printf("%s %ld:", strError, *size); // Print description and size
-	std::printf(" %d", pdata[0]);			 // Print the first element as decimal
-	for (int16_t i = 1; i < *size; i++)		 // Print remaining elements
-	{
-		std::printf(",%d", pdata[i]);
-	}
-	std::printf("\n"); // Print newline
-#endif
+	uint64_t ts = 0;
+	std::memcpy(&ts, data, sizeof(ts));
+	printHeader(ts);
+	printTraceArrayImpl<int8_t, true, false>(m_header, data, "8", "%d");
 }
 
 // Prints an error message received from an Interrupt Service Routine (ISR).
