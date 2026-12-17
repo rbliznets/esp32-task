@@ -237,7 +237,7 @@ void CBaseTaskTest::run()
           switch (msg.msgID)
           {
           case MSG_ECHO:
-            delete[] msg.msgBody;
+            vPortFree(msg.msgBody);
             mFlag = true;
             break;
           default:
