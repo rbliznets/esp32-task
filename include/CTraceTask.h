@@ -202,6 +202,14 @@ public:
 	*/
 	virtual void traceFromISR(const char *strError, int16_t errCode, BaseType_t *pxHigherPriorityTaskWoken) override;
 
+	/// Non-virtual IRAM-safe ISR trace implementation (called directly from CTraceList without vtable).
+	void traceFromISRNonVirtual(const char *strError, int16_t errCode, BaseType_t *pxHigherPriorityTaskWoken);
+
+	/// Static IRAM-safe entry point registered with CTraceList in task context.
+	static void traceFromISRStatic(void *ctx, const char *strError, int16_t errCode, BaseType_t *pxHigherPriorityTaskWoken);
+
+	TraceFromISRFn getIsrTraceHandler() const override { return &CTraceTask::traceFromISRStatic; }
+
 	/// Виртуальный метод массива данных
 	/*!
 	  \param[in] strError Сообщение об ошибке.

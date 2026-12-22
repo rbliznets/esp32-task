@@ -12,7 +12,7 @@
 #include <cstdio>
 #include <cstring>
 #include "sdkconfig.h"
-#include "CTrace.h"
+#include "esp_log.h"
 #include "esp_heap_caps.h"
 
 // Static task function that serves as the entry point for the FreeRTOS task.
@@ -36,8 +36,9 @@ void CBaseTask::vTask(void *pvParameters)
 #endif
 
 	// Delete the associated message queue after the task logic finishes.
-	vQueueDelete(task->mTaskQueue);
-	task->mTaskQueue = nullptr;
+	QueueHandle_t q = __atomic_exchange_n(&task->mTaskQueue, nullptr, __ATOMIC_ACQ_REL);
+	if (q != nullptr)
+		vQueueDelete(q);
 	ESP_LOGD(pcTaskGetName(nullptr), "exit");
 
 	// Последнее обращение к объекту: release/acquire с waitForExit() делает
@@ -57,7 +58,7 @@ void CBaseTask::vTask(void *pvParameters)
 
 void CBaseTask::waitForExit()
 {
-	const TaskHandle_t handle = mTaskHandle;
+	const TaskHandle_t handle = __atomic_load_n(&mTaskHandle, __ATOMIC_ACQUIRE);
 	if (handle == nullptr)
 		return;
 	assert(handle != xTaskGetCurrentTaskHandle());
@@ -86,12 +87,9 @@ void CBaseTask::waitForExit()
 CBaseTask::~CBaseTask()
 {
 #if (INCLUDE_vTaskDelete == 1)
-	if (mTaskHandle != nullptr) // Check if the task handle is valid.
+	TaskHandle_t handle = __atomic_exchange_n(&mTaskHandle, nullptr, __ATOMIC_ACQ_REL);
+	if (handle != nullptr) // Check if the task handle is valid.
 	{
-		// Delete the message queue if it exists.
-		if (mTaskQueue != nullptr)
-			vQueueDelete(mTaskQueue);
-
 		// При штатном shutdown владелец вызвал waitForExit() ДО delete
 		// наследника: задача приостановлена и уже не выполняется ни на одном
 		// ядре. Деструктор сохраняет прежнее принудительное удаление для
@@ -102,14 +100,18 @@ CBaseTask::~CBaseTask()
 		// нужен именно vTaskDeleteWithCaps() (он сам делает heap_caps_free()/
 		// vPortFree() после удаления). Иначе вызывает молчаливую утечку стека
 		// на каждое пересоздание задачи.
+		// Задача удаляется ДО очереди, чтобы при аварийном удалении работающая
+		// задача не обратилась к уже освобождённой mTaskQueue.
 #ifdef CONFIG_SPIRAM
-		vTaskDeleteWithCaps(mTaskHandle);
+		vTaskDeleteWithCaps(handle);
 #else
-		vTaskDelete(mTaskHandle);
+		vTaskDelete(handle);
 #endif
-		mTaskHandle = nullptr;
 	}
 #endif
+	QueueHandle_t q = __atomic_exchange_n(&mTaskQueue, nullptr, __ATOMIC_ACQ_REL);
+	if (q != nullptr)
+		vQueueDelete(q);
 }
 
 // Initializes the task by creating the message queue and starting the task in the FreeRTOS scheduler.
@@ -117,42 +119,60 @@ CBaseTask::~CBaseTask()
 void CBaseTask::init(const char *name, unsigned short usStack, UBaseType_t uxPriority, UBaseType_t queueLength, BaseType_t coreID, bool psram)
 {
 	// Validate input parameters against FreeRTOS configuration limits.
-	assert(uxPriority <= configMAX_PRIORITIES);
+	assert(name != nullptr);
+	assert(uxPriority < configMAX_PRIORITIES);
 	assert(usStack >= configMINIMAL_STACK_SIZE);
+	assert(queueLength > 0);
 	assert(std::strlen(name) < configMAX_TASK_NAME_LEN);
+
+	// Prevent re-initializing an already active task.
+	if ((__atomic_load_n(&mTaskHandle, __ATOMIC_ACQUIRE) != nullptr) ||
+	    (__atomic_load_n(&mTaskQueue, __ATOMIC_ACQUIRE) != nullptr))
+	{
+		ESP_LOGW(name, "Task already initialized");
+		return;
+	}
 
 	// Reset before creation: the new task can start on another core immediately.
 	mRunFinished.store(false, std::memory_order_relaxed);
+	mDroppedMessages.store(0, std::memory_order_relaxed);
 	// Create the FreeRTOS queue for task messages.
-	mTaskQueue = xQueueCreate(queueLength, sizeof(STaskMessage));
-	if (mTaskQueue == nullptr)
+	QueueHandle_t q = xQueueCreate(queueLength, sizeof(STaskMessage));
+	if (q == nullptr)
 	{
 		ESP_LOGE(name, "Task queue creation failed");
 		return;
 	}
+	__atomic_store_n(&mTaskQueue, q, __ATOMIC_RELEASE);
 	BaseType_t created;
+	TaskHandle_t handle = nullptr;
 
 #ifdef CONFIG_SPIRAM
 	if (psram)
 	{
 		// Create the FreeRTOS task pinned to the specified core, using PSRAM for the stack.
-		created = xTaskCreatePinnedToCoreWithCaps(vTask, name, usStack, this, uxPriority, &mTaskHandle, coreID, MALLOC_CAP_SPIRAM);
+		created = xTaskCreatePinnedToCoreWithCaps(vTask, name, usStack, this, uxPriority, &handle, coreID, MALLOC_CAP_SPIRAM);
 	}
 	else
 	{
 		// Create the FreeRTOS task pinned to the specified core, using standard heap for the stack.
-		created = xTaskCreatePinnedToCoreWithCaps(vTask, name, usStack, this, uxPriority, &mTaskHandle, coreID, MALLOC_CAP_INTERNAL);
-	}	 
+		created = xTaskCreatePinnedToCoreWithCaps(vTask, name, usStack, this, uxPriority, &handle, coreID, MALLOC_CAP_INTERNAL);
+	}
 #else
 	// Create the FreeRTOS task, pin it to the specified core, and store its handle.
-	created = xTaskCreatePinnedToCore(vTask, name, usStack, this, uxPriority, &mTaskHandle, coreID);
+	created = xTaskCreatePinnedToCore(vTask, name, usStack, this, uxPriority, &handle, coreID);
 #endif
 	if (created != pdPASS)
 	{
 		ESP_LOGE(name, "Task creation failed");
-		mTaskHandle = nullptr;
-		vQueueDelete(mTaskQueue);
-		mTaskQueue = nullptr;
+		__atomic_store_n(&mTaskHandle, nullptr, __ATOMIC_RELEASE);
+		QueueHandle_t oldQ = __atomic_exchange_n(&mTaskQueue, nullptr, __ATOMIC_ACQ_REL);
+		if (oldQ != nullptr)
+			vQueueDelete(oldQ);
+	}
+	else
+	{
+		__atomic_store_n(&mTaskHandle, handle, __ATOMIC_RELEASE);
 	}
 }
 
@@ -162,24 +182,43 @@ void CBaseTask::init(const char *name, unsigned short usStack, UBaseType_t uxPri
 bool CBaseTask::sendMessage(STaskMessage *msg, TickType_t xTicksToWait, bool free_mem)
 {
 	assert(msg != nullptr); // Ensure the message pointer is valid.
+	if (msg == nullptr)
+		return false;
+
+	QueueHandle_t q = __atomic_load_n(&mTaskQueue, __ATOMIC_ACQUIRE);
+	if (q == nullptr)
+	{
+		if (free_mem)
+			vPortFree(msg->msgBody);
+		mDroppedMessages.fetch_add(1, std::memory_order_relaxed);
+		return false;
+	}
 
 	// Attempt to send the message to the back of the queue.
-	if (xQueueSend(mTaskQueue, msg, xTicksToWait) == pdPASS)
+	if (xQueueSend(q, msg, xTicksToWait) == pdPASS)
 	{
 		// If notification is enabled, notify the task.
 		if (mNotify != 0)
 		{
-			return (xTaskNotify(mTaskHandle, mNotify, eSetBits) == pdPASS);
+			TaskHandle_t handle = __atomic_load_n(&mTaskHandle, __ATOMIC_ACQUIRE);
+			if (handle == nullptr)
+			{
+				mDroppedMessages.fetch_add(1, std::memory_order_relaxed);
+				return false;
+			}
+			return (xTaskNotify(handle, mNotify, eSetBits) == pdPASS);
 		}
 		else
 			return true; // Message sent successfully without notification.
 	}
 	else
 	{
-		// If sending failed, free the message body memory if requested and log a warning.
+		// If sending failed, free the message body memory if requested.
+		// Never call traceLog here: CTraceTask inherits CBaseTask, so logging on queue full
+		// would self-deadlock CTraceList::mMutex.
 		if (free_mem)
 			vPortFree(msg->msgBody);
-		TRACE_WARNING(pcTaskGetName(mTaskHandle), msg->msgID);
+		mDroppedMessages.fetch_add(1, std::memory_order_relaxed);
 		return false;
 	}
 }
@@ -190,24 +229,42 @@ bool CBaseTask::sendMessage(STaskMessage *msg, TickType_t xTicksToWait, bool fre
 bool CBaseTask::sendMessageFront(STaskMessage *msg, TickType_t xTicksToWait, bool free_mem)
 {
 	assert(msg != nullptr); // Ensure the message pointer is valid.
+	if (msg == nullptr)
+		return false;
+
+	QueueHandle_t q = __atomic_load_n(&mTaskQueue, __ATOMIC_ACQUIRE);
+	if (q == nullptr)
+	{
+		if (free_mem)
+			vPortFree(msg->msgBody);
+		mDroppedMessages.fetch_add(1, std::memory_order_relaxed);
+		return false;
+	}
 
 	// Attempt to send the message to the front of the queue.
-	if (xQueueSendToFront(mTaskQueue, msg, xTicksToWait) == pdPASS)
+	if (xQueueSendToFront(q, msg, xTicksToWait) == pdPASS)
 	{
 		// If notification is enabled, notify the task.
 		if (mNotify != 0)
 		{
-			return (xTaskNotify(mTaskHandle, mNotify, eSetBits) == pdPASS);
+			TaskHandle_t handle = __atomic_load_n(&mTaskHandle, __ATOMIC_ACQUIRE);
+			if (handle == nullptr)
+			{
+				mDroppedMessages.fetch_add(1, std::memory_order_relaxed);
+				return false;
+			}
+			return (xTaskNotify(handle, mNotify, eSetBits) == pdPASS);
 		}
 		else
 			return true; // Message sent successfully without notification.
 	}
 	else
 	{
-		// If sending failed, free the message body memory if requested and log a warning.
+		// If sending failed, free the message body memory if requested.
+		// Never call traceLog here (avoids self-deadlock via CTraceTask).
 		if (free_mem)
 			vPortFree(msg->msgBody);
-		TRACE_WARNING(pcTaskGetName(mTaskHandle), msg->msgID);
+		mDroppedMessages.fetch_add(1, std::memory_order_relaxed);
 		return false;
 	}
 }
@@ -218,22 +275,31 @@ bool CBaseTask::sendMessageFront(STaskMessage *msg, TickType_t xTicksToWait, boo
 // Returns true if the message was successfully sent, false otherwise.
 bool IRAM_ATTR CBaseTask::sendMessageFromISR(STaskMessage *msg, BaseType_t *pxHigherPriorityTaskWoken)
 {
-	assert(msg != nullptr); // Ensure the message pointer is valid.
+	if (msg == nullptr)
+		return false;
+
+	QueueHandle_t q = __atomic_load_n(&mTaskQueue, __ATOMIC_ACQUIRE);
+	if (q == nullptr)
+	{
+		mDroppedMessages.fetch_add(1, std::memory_order_relaxed);
+		return false;
+	}
 
 	// Attempt to send the message to the back of the queue from ISR context.
-	if (xQueueSendToBackFromISR(mTaskQueue, msg, pxHigherPriorityTaskWoken) == pdPASS)
+	if (xQueueSendToBackFromISR(q, msg, pxHigherPriorityTaskWoken) == pdPASS)
 	{
 		// If notification is enabled, notify the task from ISR context.
 		if (mNotify != 0)
 		{
-			if (xTaskNotifyFromISR(mTaskHandle, mNotify, eSetBits, pxHigherPriorityTaskWoken) == pdPASS)
+			TaskHandle_t handle = __atomic_load_n(&mTaskHandle, __ATOMIC_ACQUIRE);
+			if ((handle != nullptr) && (xTaskNotifyFromISR(handle, mNotify, eSetBits, pxHigherPriorityTaskWoken) == pdPASS))
 			{
 				return true;
 			}
 			else
 			{
-				// If notification failed, log the error from ISR context.
-				TRACE_FROM_ISR("sendMessageFromISR2", msg->msgID, pxHigherPriorityTaskWoken);
+				// Never call TRACE_FROM_ISR here: infinite recursion if CTraceTask's queue is full.
+				mDroppedMessages.fetch_add(1, std::memory_order_relaxed);
 				return false;
 			}
 		}
@@ -242,8 +308,8 @@ bool IRAM_ATTR CBaseTask::sendMessageFromISR(STaskMessage *msg, BaseType_t *pxHi
 	}
 	else
 	{
-		// If sending failed, log the error from ISR context.
-		TRACE_FROM_ISR("sendMessageFromISR", msg->msgID, pxHigherPriorityTaskWoken);
+		// Never call TRACE_FROM_ISR here: infinite recursion if CTraceTask's queue is full.
+		mDroppedMessages.fetch_add(1, std::memory_order_relaxed);
 		return false;
 	}
 }
@@ -254,22 +320,31 @@ bool IRAM_ATTR CBaseTask::sendMessageFromISR(STaskMessage *msg, BaseType_t *pxHi
 // Returns true if the message was successfully sent, false otherwise.
 bool IRAM_ATTR CBaseTask::sendMessageFrontFromISR(STaskMessage *msg, BaseType_t *pxHigherPriorityTaskWoken)
 {
-	assert(msg != nullptr); // Ensure the message pointer is valid.
+	if (msg == nullptr)
+		return false;
+
+	QueueHandle_t q = __atomic_load_n(&mTaskQueue, __ATOMIC_ACQUIRE);
+	if (q == nullptr)
+	{
+		mDroppedMessages.fetch_add(1, std::memory_order_relaxed);
+		return false;
+	}
 
 	// Attempt to send the message to the front of the queue from ISR context.
-	if (xQueueSendToFrontFromISR(mTaskQueue, msg, pxHigherPriorityTaskWoken) == pdPASS)
+	if (xQueueSendToFrontFromISR(q, msg, pxHigherPriorityTaskWoken) == pdPASS)
 	{
 		// If notification is enabled, notify the task from ISR context.
 		if (mNotify != 0)
 		{
-			if (xTaskNotifyFromISR(mTaskHandle, mNotify, eSetBits, pxHigherPriorityTaskWoken) == pdPASS)
+			TaskHandle_t handle = __atomic_load_n(&mTaskHandle, __ATOMIC_ACQUIRE);
+			if ((handle != nullptr) && (xTaskNotifyFromISR(handle, mNotify, eSetBits, pxHigherPriorityTaskWoken) == pdPASS))
 			{
 				return true;
 			}
 			else
 			{
-				// If notification failed, log the error from ISR context.
-				TRACE_FROM_ISR("sendMessageFrontFromISR2", msg->msgID, pxHigherPriorityTaskWoken);
+				// Never call TRACE_FROM_ISR here: infinite recursion if CTraceTask's queue is full.
+				mDroppedMessages.fetch_add(1, std::memory_order_relaxed);
 				return false;
 			}
 		}
@@ -278,8 +353,8 @@ bool IRAM_ATTR CBaseTask::sendMessageFrontFromISR(STaskMessage *msg, BaseType_t 
 	}
 	else
 	{
-		// If sending failed, log the error from ISR context.
-		TRACE_FROM_ISR("sendMessageFrontFromISR", msg->msgID, pxHigherPriorityTaskWoken);
+		// Never call TRACE_FROM_ISR here: infinite recursion if CTraceTask's queue is full.
+		mDroppedMessages.fetch_add(1, std::memory_order_relaxed);
 		return false;
 	}
 }
@@ -290,9 +365,15 @@ bool IRAM_ATTR CBaseTask::sendMessageFrontFromISR(STaskMessage *msg, BaseType_t 
 bool CBaseTask::getMessage(STaskMessage *msg, TickType_t xTicksToWait)
 {
 	assert(msg != nullptr); // Ensure the message pointer is valid for receiving data.
+	if (msg == nullptr)
+		return false;
+
+	QueueHandle_t q = __atomic_load_n(&mTaskQueue, __ATOMIC_ACQUIRE);
+	if (q == nullptr)
+		return false;
 
 	// Attempt to receive a message from the queue.
-	const bool res = (xQueueReceive(mTaskQueue, msg, xTicksToWait) == pdTRUE);
+	const bool res = (xQueueReceive(q, msg, xTicksToWait) == pdTRUE);
 	// Каждая итерация цикла задачи начинается с этого вызова: сбрасываем watchdog
 	wdtReset();
 	return res;

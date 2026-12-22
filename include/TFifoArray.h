@@ -14,6 +14,8 @@
 #pragma once
 
 #include <cstring>
+#include <cassert>
+#include <type_traits>
 
 template <typename T>
 /// Template for a circular FIFO buffer.
@@ -22,9 +24,11 @@ template <typename T>
 ///          It uses an internal index to track the current write position.
 class TFifoArray
 {
+	static_assert(std::is_trivially_copyable_v<T>, "TFifoArray requires a trivially copyable type");
+
 protected:
 	/// Internal buffer array to store elements of type T.
-	T *mBuffer;
+	T *mBuffer = nullptr;
 
 	/// Size of the buffer (total number of elements it can hold).
 	int mSize;
@@ -37,10 +41,15 @@ public:
 	/// Constructor.
 	/// @details Allocates memory for the internal buffer of the specified size.
 	/// @param[in] size The size of the buffer to create.
-	TFifoArray(int size) : mSize(size), mIndex(0)
+	TFifoArray(int size) : mBuffer(nullptr), mSize((size > 0) ? size : 0), mIndex(0)
 	{
-		mBuffer = new T[mSize];
+		assert(size > 0);
+		if (mSize > 0)
+			mBuffer = new T[mSize]();
 	}
+
+	TFifoArray(const TFifoArray &) = delete;
+	TFifoArray &operator=(const TFifoArray &) = delete;
 
 	/// Destructor.
 	/// @details Deallocates the memory used by the internal buffer.
@@ -62,6 +71,9 @@ public:
 	/// @param[in] size Number of elements in the input data array.
 	void push(T *data, int size)
 	{
+		if ((data == nullptr) || (size <= 0) || (mSize <= 0) || (mBuffer == nullptr))
+			return;
+
 		if (size >= mSize)
 		{
 			// If input data is larger than or equal to buffer, overwrite buffer
@@ -102,6 +114,9 @@ public:
 	/// @param[in] value The single element to push.
 	void push(T value)
 	{
+		if ((mSize <= 0) || (mBuffer == nullptr))
+			return;
+
 		mBuffer[mIndex] = value;
 		if (mIndex == (mSize - 1))
 			mIndex = 0; // Wrap around to the beginning
@@ -118,6 +133,12 @@ public:
 	/// @return A reference to the requested element.
 	T &operator[](int index)
 	{
+		assert((mSize > 0) && (mBuffer != nullptr));
+		if ((mSize <= 0) || (mBuffer == nullptr))
+		{
+			static T dummy{};
+			return dummy;
+		}
 		// Calculate the absolute index, wrapping around the buffer size
 		int i = (mIndex + index) % mSize;
 		if (i < 0)
@@ -132,6 +153,9 @@ public:
 	/// @return A pointer to the beginning of the aligned buffer (mBuffer).
 	T *align()
 	{
+		if ((mSize <= 0) || (mBuffer == nullptr))
+			return mBuffer;
+
 		if (mIndex != 0) // Only align if necessary
 		{
 			int n = mSize - mIndex;	 // Number of elements from current index to end
@@ -163,6 +187,8 @@ public:
 	/// @details Fills the entire internal buffer with zeros and resets the write index to 0.
 	inline void clear()
 	{
+		if ((mSize <= 0) || (mBuffer == nullptr))
+			return;
 		std::memset(mBuffer, 0, sizeof(T) * mSize); // Fill buffer with zeros
 		mIndex = 0;									// Reset index
 	}

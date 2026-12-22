@@ -25,9 +25,10 @@ CLock::CLock(bool internal):mInternal(internal)
 
 CLock::~CLock()
 {
-	if(mInternal)
+	if (mInternal && (mMutex != nullptr))
 	{
-		vSemaphoreDelete( mMutex );
+		vSemaphoreDelete(mMutex);
+		mMutex = nullptr;
 	}
 }
 
@@ -35,7 +36,8 @@ void CLock::init(SemaphoreHandle_t mutex)
 {
 	if(mInternal)
 	{
-		vSemaphoreDelete( mMutex );
+		if (mMutex != nullptr)
+			vSemaphoreDelete(mMutex);
 		mInternal = false;
 	}
 	mMutex = mutex;

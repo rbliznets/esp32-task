@@ -30,18 +30,21 @@ static portMUX_TYPE sAliveMux = portMUX_INITIALIZER_UNLOCKED;
 // задачи bt/logic - к CPU1), и колбэк уйдёт по освобождённой памяти.
 static CSoftwareTimer *sRunningCallback = nullptr;
 
-static void alive_add(CSoftwareTimer *t)
+static bool alive_add(CSoftwareTimer *t)
 {
+	bool added = false;
 	portENTER_CRITICAL(&sAliveMux);
 	for (auto &slot : sAliveTimers)
 	{
 		if (slot == nullptr)
 		{
 			slot = t;
+			added = true;
 			break;
 		}
 	}
 	portEXIT_CRITICAL(&sAliveMux);
+	return added;
 }
 
 static void alive_remove(CSoftwareTimer *t)
@@ -56,26 +59,6 @@ static void alive_remove(CSoftwareTimer *t)
 		}
 	}
 	portEXIT_CRITICAL(&sAliveMux);
-}
-
-/// Пометить объект как занятый колбэком, если он ещё жив.
-/// Проверка реестра и пометка выполняются атомарно - иначе деструктор,
-/// стартовавший между ними, не узнает о колбэке в работе.
-static bool alive_enter_callback(CSoftwareTimer *t)
-{
-	bool res = false;
-	portENTER_CRITICAL(&sAliveMux);
-	for (auto &slot : sAliveTimers)
-	{
-		if (slot == t)
-		{
-			res = true;
-			sRunningCallback = t;
-			break;
-		}
-	}
-	portEXIT_CRITICAL(&sAliveMux);
-	return res;
 }
 
 static void alive_exit_callback()
@@ -120,9 +103,12 @@ CSoftwareTimer::CSoftwareTimer(uint8_t xNotifyBit, uint16_t timerCmd)
 	{
 		TRACE_ERROR("CSoftwareTimer has not created", -1);
 	}
-	else
+	else if (!alive_add(this))
 	{
-		alive_add(this);
+		TRACE_ERROR("CSoftwareTimer alive registry full", -1);
+		const TickType_t waitTicks = (xTimerGetTimerDaemonTaskHandle() == xTaskGetCurrentTaskHandle()) ? 0 : portMAX_DELAY;
+		xTimerDelete(mTimerHandle, waitTicks);
+		mTimerHandle = nullptr;
 	}
 }
 
@@ -141,17 +127,26 @@ CSoftwareTimer::~CSoftwareTimer()
 		// у демона под руками: xTimerStop/xTimerDelete этого не гарантируют,
 		// они лишь ставят команду в очередь и возвращают управление сразу.
 		// Из самого демона (колбэк удаляет свой же таймер) ждать нельзя - deadlock.
-		if (xTimerGetTimerDaemonTaskHandle() != xTaskGetCurrentTaskHandle())
+		const bool inDaemon = (xTimerGetTimerDaemonTaskHandle() == xTaskGetCurrentTaskHandle());
+		if (!inDaemon)
 		{
 			while (alive_in_callback(this))
 				vTaskDelay(1);
+			// Команды демону ставим в очередь с бесконечным ожиданием: таймаут в
+			// 1 тик при полной очереди команд оставлял таймер живым навсегда.
+			while (xTimerStop(mTimerHandle, portMAX_DELAY) != pdPASS)
+				vTaskDelay(1);
+			while (xTimerDelete(mTimerHandle, portMAX_DELAY) != pdPASS)
+				vTaskDelay(1);
 		}
-		// Команды демону ставим в очередь с бесконечным ожиданием: таймаут в
-		// 1 тик при полной очереди команд оставлял таймер живым навсегда.
-		while (xTimerStop(mTimerHandle, portMAX_DELAY) != pdPASS)
-			vTaskDelay(1);
-		while (xTimerDelete(mTimerHandle, portMAX_DELAY) != pdPASS)
-			vTaskDelay(1);
+		else
+		{
+			// Изнутри Tmr Svc блокироваться на очереди команд нельзя (deadlock).
+			if (xTimerStop(mTimerHandle, 0) != pdPASS)
+				TRACE_ERROR("CSoftwareTimer:xTimerStop in daemon failed", -1);
+			if (xTimerDelete(mTimerHandle, 0) != pdPASS)
+				TRACE_ERROR("CSoftwareTimer:xTimerDelete in daemon failed", -2);
+		}
 		mTimerHandle = nullptr;
 	}
 }
@@ -161,15 +156,41 @@ void CSoftwareTimer::vTimerCallback(TimerHandle_t xTimer)
 {
 	// Get the pointer to the CSoftwareTimer object from the timer's ID data
 	CSoftwareTimer *tm = (CSoftwareTimer *)pvTimerGetTimerID(xTimer);
+	if (tm == nullptr)
+		return;
 
 	// Объект мог быть удалён между истечением таймера и вызовом колбэка -
 	// проверяем по реестру живых таймеров, прежде чем разыменовывать, и на
 	// время колбэка помечаем объект занятым (деструктор дождётся выхода).
-	if (!alive_enter_callback(tm))
+	bool alive = false;
+	ETimerEvent eventType = ETimerEvent::Notify;
+	CBaseTask *task = nullptr;
+	TaskHandle_t taskToNotify = nullptr;
+	uint8_t notifyBit = 0;
+	uint16_t timerCmd = 0;
+
+	portENTER_CRITICAL(&sAliveMux);
+	for (auto &slot : sAliveTimers)
+	{
+		if (slot == tm)
+		{
+			alive = true;
+			sRunningCallback = tm;
+			eventType = tm->mEventType;
+			task = tm->mTask;
+			taskToNotify = tm->mTaskToNotify;
+			notifyBit = tm->mNotifyBit;
+			timerCmd = tm->mTimerCmd;
+			break;
+		}
+	}
+	portEXIT_CRITICAL(&sAliveMux);
+
+	if (!alive)
 		return;
 
 	// Call the timer() method on the CSoftwareTimer object
-	tm->timer();
+	tm->timer(eventType, task, taskToNotify, notifyBit, timerCmd);
 
 	alive_exit_callback();
 }
@@ -178,39 +199,32 @@ void CSoftwareTimer::vTimerCallback(TimerHandle_t xTimer)
 int CSoftwareTimer::start(uint32_t period, bool autoRefresh)
 {
 	// Verify that the period is greater than 0
-	assert(msToTicks(period) > 0);
+	const TickType_t ticks = msToTicks(period);
+	assert(ticks > 0);
+	if ((mTimerHandle == nullptr) || (ticks == 0))
+		return -3;
 
 	// Stop the timer before starting with new parameters
 	stop();
 
 	// Set the event type to notification and get the current task handle for notification
+	portENTER_CRITICAL(&sAliveMux);
 	mEventType = ETimerEvent::Notify;
+	mTask = nullptr;
 	mTaskToNotify = xTaskGetCurrentTaskHandle();
+	portEXIT_CRITICAL(&sAliveMux);
 
 	// Set the timer's reload mode (one-shot or periodic)
-	vTimerSetReloadMode(mTimerHandle, autoRefresh);
+	vTimerSetReloadMode(mTimerHandle, autoRefresh ? pdTRUE : pdFALSE);
 
-	// Change the timer's period to the specified value
-	if (xTimerChangePeriod(mTimerHandle, msToTicks(period), 1) != pdTRUE)
+	// xTimerChangePeriod automatically starts a dormant timer with the new period
+	if (xTimerChangePeriod(mTimerHandle, ticks, 1) != pdPASS)
 	{
 		TRACE_ERROR("CSoftwareTimer:xTimerChangePeriod failed", (uint16_t)period);
 		return -2;
 	}
 
-	// Start the timer
-	if (xTimerStart(mTimerHandle, 1) == pdTRUE)
-	{
-		// #if CONFIG_PM_ENABLE
-		// 		// Acquire the power management lock to prevent light sleep mode
-		// 		esp_pm_lock_acquire(mPMLock);
-		// #endif
-		return 0;
-	}
-	else
-	{
-		TRACE_ERROR("CSoftwareTimer:xTimerStart failed", (uint16_t)period);
-		return -1;
-	}
+	return 0;
 }
 
 // Overloaded start method to send a message to a CBaseTask
@@ -220,41 +234,40 @@ int CSoftwareTimer::start(CBaseTask *task, ETimerEvent event, uint32_t period, b
 	assert(task != nullptr);
 
 	// Verify that the period is greater than 0
-	assert(msToTicks(period) > 0);
+	const TickType_t ticks = msToTicks(period);
+	assert(ticks > 0);
+	if ((mTimerHandle == nullptr) || (task == nullptr) || (ticks == 0))
+		return -3;
 
 	// Stop the timer before starting with new parameters
 	stop();
 
 	// Set the event type and the task to notify/send message to
+	portENTER_CRITICAL(&sAliveMux);
 	mEventType = event;
 	mTask = task;
 	mTaskToNotify = mTask->getTask();
+	portEXIT_CRITICAL(&sAliveMux);
 
 	// Set the timer's reload mode (one-shot or periodic)
-	vTimerSetReloadMode(mTimerHandle, autoRefresh);
+	vTimerSetReloadMode(mTimerHandle, autoRefresh ? pdTRUE : pdFALSE);
 
-	// Change the timer's period to the specified value
-	if (xTimerChangePeriod(mTimerHandle, msToTicks(period), 1) != pdTRUE)
+	// xTimerChangePeriod automatically starts a dormant timer with the new period
+	if (xTimerChangePeriod(mTimerHandle, ticks, 1) != pdPASS)
 	{
 		TRACE_ERROR("CSoftwareTimer:xTimerChangePeriod failed", (uint16_t)period);
 		return -2;
 	}
 
-	// Start the timer
-	if (xTimerStart(mTimerHandle, 1) == pdTRUE)
-	{
-		return 0;
-	}
-	else
-	{
-		TRACE_ERROR("CSoftwareTimer:xTimerStart failed", (uint16_t)period);
-		return -1;
-	}
+	return 0;
 }
 
 // Method to stop the timer
 int CSoftwareTimer::stop()
 {
+	if (mTimerHandle == nullptr)
+		return -1;
+
 	// Check if the timer is running
 	if (isRun())
 	{
@@ -282,13 +295,30 @@ int CSoftwareTimer::stop()
 }
 
 // Method called by the timer callback to handle the timer event
-void CSoftwareTimer::timer()
+void CSoftwareTimer::timer(ETimerEvent eventType, CBaseTask *task, TaskHandle_t taskToNotify, uint8_t notifyBit, uint16_t timerCmd)
 {
 	// Handle notification event
-	if (mEventType == ETimerEvent::Notify)
-		xTaskNotify(mTaskToNotify, (1 << mNotifyBit), eSetBits);
+	if (eventType == ETimerEvent::Notify)
+	{
+		if (taskToNotify != nullptr)
+			xTaskNotify(taskToNotify, (1UL << notifyBit), eSetBits);
+	}
 
 	// Handle send-back event (sends a command message to the task)
-	else if (mEventType == ETimerEvent::SendBack)
-		mTask->sendCmd(mTimerCmd, 0, 0, 1);
+	else if (eventType == ETimerEvent::SendBack)
+	{
+		if (task != nullptr)
+			task->sendCmd(timerCmd, 0, 0, 0);
+	}
+
+	// Handle send-front event (sends a high-priority command message to the task)
+	else if (eventType == ETimerEvent::SendFront)
+	{
+		if (task != nullptr)
+		{
+			STaskMessage msg{};
+			msg.msgID = timerCmd;
+			task->sendMessageFront(&msg, 0, false);
+		}
+	}
 }

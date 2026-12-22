@@ -31,7 +31,9 @@ protected:
 	gptimer_alarm_config_t m_alarm_config = {
 		.alarm_count = 1000000, // period = 1s @resolution 1MHz
 		.reload_count = 0,		// counter will reload with 0 on alarm event
-		.flags = {0}};
+		.flags = {
+			.auto_reload_on_alarm = 0,
+		}};
 
 	/// Flag indicating if the timer is currently running.
 	bool mRun = false;
@@ -46,7 +48,7 @@ protected:
 	static bool timer_on_alarm_cb(gptimer_handle_t timer, const gptimer_alarm_event_data_t *edata, void *user_ctx);
 
 	/// Task handle for the task to be notified upon timer alarm.
-	TaskHandle_t mTaskToNotify;
+	TaskHandle_t mTaskToNotify = nullptr;
 
 	/// Notification bit number (0-31) used to notify the task about the timer event.
 	uint8_t mNotifyBit;
@@ -62,11 +64,11 @@ protected:
 	CBaseTask *mTask = nullptr;
 
 	/// Specifies the method of communication upon timer alarm (Notify, SendBack, SendFront).
-	ETimerEvent mEventType;
+	ETimerEvent mEventType = ETimerEvent::Notify;
 
 	/// Function called when a timer event occurs.
 	/// @details Handles sending the notification or message based on `mEventType`.
-	void timer();
+	bool timer();
 
 public:
 	/// Constructor.
@@ -74,6 +76,8 @@ public:
 	/// @param[in] xNotifyBit Notification bit number (0-31) for task notifications (default 0).
 	/// @param[in] timerCmd Command ID number used when sending messages (default 10000).
 	CDelayTimer(uint8_t xNotifyBit = 0, uint16_t timerCmd = 10000);
+	CDelayTimer(const CDelayTimer &) = delete;
+	CDelayTimer &operator=(const CDelayTimer &) = delete;
 
 	/// Destructor.
 	/// @details Stops and deletes the associated hardware timer.

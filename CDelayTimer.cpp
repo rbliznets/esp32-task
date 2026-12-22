@@ -29,7 +29,10 @@ CDelayTimer::CDelayTimer(uint8_t xNotifyBit, uint16_t timerCmd) : mNotifyBit(xNo
 		.direction = GPTIMER_COUNT_UP,		// Count up
 		.resolution_hz = 1000000,			// Frequency 1 MHz (1 tick = 1 microsecond)
 		.intr_priority = 0,					// Interrupt priority
-		.flags = {1, 0}						// Configuration flags
+		.flags = {
+			.intr_shared = 1,
+			.allow_pd = 0,
+		}
 	};
 
 	// Register the callback function for handling timer events
@@ -41,6 +44,7 @@ CDelayTimer::CDelayTimer(uint8_t xNotifyBit, uint16_t timerCmd) : mNotifyBit(xNo
 	// Create a new timer
 	if ((er = gptimer_new_timer(&mTimer_config, &mTimerHandle)) != ESP_OK)
 	{
+		mTimerHandle = nullptr;
 		TRACE_ERROR("CDelayTimer:gptimer_new_timer failed", er); // Log error
 	}
 	else
@@ -50,6 +54,7 @@ CDelayTimer::CDelayTimer(uint8_t xNotifyBit, uint16_t timerCmd) : mNotifyBit(xNo
 		{
 			TRACE_ERROR("CDelayTimer:gptimer_register_event_callbacks failed", er); // Log error
 			gptimer_del_timer(mTimerHandle);										// Delete timer on error
+			mTimerHandle = nullptr;
 		}
 	}
 }
@@ -61,10 +66,14 @@ CDelayTimer::CDelayTimer(uint8_t xNotifyBit, uint16_t timerCmd) : mNotifyBit(xNo
 CDelayTimer::~CDelayTimer()
 {
 	stop();											// Stop the timer
-	esp_err_t er = gptimer_del_timer(mTimerHandle); // Delete the timer
-	if (er != ESP_OK)
+	if (mTimerHandle != nullptr)
 	{
-		TRACE_ERROR("CDelayTimer:gptimer_del_timer failed", er); // Log error
+		esp_err_t er = gptimer_del_timer(mTimerHandle); // Delete the timer
+		mTimerHandle = nullptr;
+		if (er != ESP_OK)
+		{
+			TRACE_ERROR("CDelayTimer:gptimer_del_timer failed", er); // Log error
+		}
 	}
 }
 
@@ -79,8 +88,7 @@ CDelayTimer::~CDelayTimer()
 bool IRAM_ATTR CDelayTimer::timer_on_alarm_cb(gptimer_handle_t timer, const gptimer_alarm_event_data_t *edata, void *user_ctx)
 {
 	CDelayTimer *tm = (CDelayTimer *)user_ctx; // Cast the pointer
-	tm->timer();							   // Call the timer handling method
-	return true;
+	return tm->timer();						   // Return true only if a higher-priority task was woken
 }
 
 /**
@@ -91,10 +99,12 @@ bool IRAM_ATTR CDelayTimer::timer_on_alarm_cb(gptimer_handle_t timer, const gpti
  * \return 0 on success, otherwise an error code.
  * \details Configures the timer to notify the current task when the period expires.
  */
-int IRAM_ATTR CDelayTimer::start(uint8_t xNotifyBit, uint32_t period, bool autoRefresh)
+int CDelayTimer::start(uint8_t xNotifyBit, uint32_t period, bool autoRefresh)
 {
 	assert(xNotifyBit < 32);		   // Verify the notification bit is valid (0-31)
-	assert(pdMS_TO_TICKS(period) > 0); // Verify the period is valid
+	assert(period > 0);				   // Verify the period in microseconds is valid
+	if ((mTimerHandle == nullptr) || (xNotifyBit >= 32) || (period == 0))
+		return -1;
 
 	esp_err_t er;
 	stop(); // Stop the timer before configuring
@@ -123,6 +133,7 @@ int IRAM_ATTR CDelayTimer::start(uint8_t xNotifyBit, uint32_t period, bool autoR
 	if ((er = gptimer_set_raw_count(mTimerHandle, 0)) != ESP_OK)
 	{
 		TRACE_ERROR("CDelayTimer:gptimer_set_raw_count failed", er); // Log error
+		gptimer_disable(mTimerHandle);								 // Disable timer on error
 		return -5;
 	}
 
@@ -147,10 +158,12 @@ int IRAM_ATTR CDelayTimer::start(uint8_t xNotifyBit, uint32_t period, bool autoR
  * \return 0 on success, otherwise an error code.
  * \details Configures the timer to send a message to the task when the period expires.
  */
-int IRAM_ATTR CDelayTimer::start(CBaseTask *task, ETimerEvent event, uint32_t period, bool autoRefresh)
+int CDelayTimer::start(CBaseTask *task, ETimerEvent event, uint32_t period, bool autoRefresh)
 {
 	assert(task != nullptr);		   // Verify the task pointer is valid
-	assert(pdMS_TO_TICKS(period) > 0); // Verify the period is valid
+	assert(period > 0);				   // Verify the period in microseconds is valid
+	if ((mTimerHandle == nullptr) || (task == nullptr) || (period == 0))
+		return -1;
 
 	esp_err_t er;
 	stop(); // Stop the timer before configuring
@@ -180,6 +193,7 @@ int IRAM_ATTR CDelayTimer::start(CBaseTask *task, ETimerEvent event, uint32_t pe
 	if ((er = gptimer_set_raw_count(mTimerHandle, 0)) != ESP_OK)
 	{
 		TRACE_ERROR("CDelayTimer:gptimer_set_raw_count failed", er); // Log error
+		gptimer_disable(mTimerHandle);								 // Disable timer on error
 		return -5;
 	}
 
@@ -200,9 +214,9 @@ int IRAM_ATTR CDelayTimer::start(CBaseTask *task, ETimerEvent event, uint32_t pe
  * \return 0 on success, otherwise -1.
  * \details Stops and disables the timer.
  */
-int IRAM_ATTR CDelayTimer::stop()
+int CDelayTimer::stop()
 {
-	if (mRun)
+	if (mRun && (mTimerHandle != nullptr))
 	{
 		gptimer_stop(mTimerHandle);	   // Stop the timer
 		gptimer_disable(mTimerHandle); // Disable the timer
@@ -211,6 +225,7 @@ int IRAM_ATTR CDelayTimer::stop()
 	}
 	else
 	{
+		mRun = false;
 		return -1; // Timer is already stopped
 	}
 }
@@ -224,46 +239,76 @@ int IRAM_ATTR CDelayTimer::stop()
  */
 int CDelayTimer::wait(uint32_t period, uint8_t xNotifyBit)
 {
+	if ((mTimerHandle == nullptr) || (xNotifyBit >= 32) || (period == 0))
+		return -1;
+
+	const uint32_t mask = (1UL << xNotifyBit);
+	uint32_t stale = 0;
+	xTaskNotifyWait(0, mask, &stale, 0);
+
 	if (start(xNotifyBit, period, false) != 0) // Start the timer
 		return -1;
 
-	uint32_t flag = 0;
-	// Wait for the timer notification
-	if (xTaskNotifyWait(0, (1 << xNotifyBit), &flag, pdMS_TO_TICKS((period / 1000) + 10)) != pdTRUE)
-	{
-		stop(); // Stop the timer on timeout
-		return -2;
-	}
+	const uint64_t timeoutMs = ((uint64_t)period / 1000ULL) + 10ULL;
+	const uint64_t rawTicks = ((timeoutMs * (uint64_t)configTICK_RATE_HZ) + 999ULL) / 1000ULL;
+	const TickType_t timeoutTicks = (rawTicks >= (uint64_t)portMAX_DELAY) ? (portMAX_DELAY - 1) : (TickType_t)rawTicks;
+	const TickType_t startTick = xTaskGetTickCount();
 
-	stop(); // Stop the timer after successful notification
-	return 0;
+	for (;;)
+	{
+		const TickType_t elapsed = xTaskGetTickCount() - startTick;
+		if (elapsed >= timeoutTicks)
+		{
+			stop(); // Stop the timer on timeout
+			return -2;
+		}
+		const TickType_t remaining = timeoutTicks - elapsed;
+		uint32_t flag = 0;
+		if (xTaskNotifyWait(0, mask, &flag, remaining) == pdTRUE)
+		{
+			if ((flag & mask) != 0)
+			{
+				stop(); // Stop the timer after successful notification
+				return 0;
+			}
+		}
+		else
+		{
+			stop(); // Stop the timer on timeout
+			return -2;
+		}
+	}
 }
 
 /**
  * \brief Handler for the timer trigger event.
  * \details Sends a notification or message to the task based on the settings.
  */
-void IRAM_ATTR CDelayTimer::timer()
+bool IRAM_ATTR CDelayTimer::timer()
 {
 	BaseType_t do_yield = pdFALSE;
 	if (mEventType == ETimerEvent::Notify)
 	{
 		// Notify the task
-		xTaskNotifyFromISR(mTaskToNotify, (1 << mNotifyBit), eSetBits, &do_yield);
+		if (mTaskToNotify != nullptr)
+			xTaskNotifyFromISR(mTaskToNotify, (1UL << mNotifyBit), eSetBits, &do_yield);
 	}
 	else
 	{
 		// Send a message to the task
-		STaskMessage msg;
-		msg.msgID = mTimerCmd; // Set the message command
-		if (mEventType == ETimerEvent::SendBack)
+		if (mTask != nullptr)
 		{
-			mTask->sendMessageFromISR(&msg, &do_yield); // Send to the back of the queue
-		}
-		else
-		{
-			mTask->sendMessageFrontFromISR(&msg, &do_yield); // Send to the front of the queue
+			STaskMessage msg{};
+			msg.msgID = mTimerCmd; // Set the message command
+			if (mEventType == ETimerEvent::SendBack)
+			{
+				mTask->sendMessageFromISR(&msg, &do_yield); // Send to the back of the queue
+			}
+			else
+			{
+				mTask->sendMessageFrontFromISR(&msg, &do_yield); // Send to the front of the queue
+			}
 		}
 	}
-	// portYIELD_FROM_ISR(do_yield); // Potential call for rescheduling (commented out)
+	return (do_yield == pdTRUE);
 }

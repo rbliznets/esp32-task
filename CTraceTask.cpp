@@ -13,6 +13,8 @@
 */
 
 #include "CTraceTask.h"
+#include <algorithm>
+#include <climits>
 #include <cstring>
 #include "esp_system.h"
 #include "CTrace.h"
@@ -29,6 +31,8 @@
 // The output format depends on the CONFIG_TRACE_USEC setting and the magnitude of 'res'.
 void CTraceTask::printHeader(uint64_t time, uint32_t n)
 {
+	if (n == 0)
+		n = 1;
 	uint64_t res = time / n; // Calculate scaled time
 
 #if (CONFIG_TRACE_USEC == 1)
@@ -176,6 +180,8 @@ namespace
 template <typename T, bool Indirect, bool Hex>
 void printTraceArrayImpl(const char *header, char *data, const char *bitsTag, const char *elemFmt)
 {
+	if (data == nullptr)
+		return;
 	uint32_t size = 0;
 	std::memcpy(&size, &data[8], sizeof(size));
 	const T *pdata = nullptr;
@@ -192,6 +198,8 @@ void printTraceArrayImpl(const char *header, char *data, const char *bitsTag, co
 		pdata = reinterpret_cast<const T *>(&data[12]);
 		strError = &data[12 + (size * sizeof(T))];
 	}
+	if (pdata == nullptr)
+		return;
 
 #ifdef CONFIG_DEBUG_TRACE_ESPLOG
 	(void)elemFmt;
@@ -315,12 +323,13 @@ void CTraceTask::printData8_2(char *data)
 // This method is designed for quick output from ISRs, often using printf directly.
 void CTraceTask::printIsrString(char *strError, int16_t errCode)
 {
+	const char *text = (strError != nullptr) ? strError : "";
 #ifdef CONFIG_DEBUG_TRACE_ESPLOG
 	// Use ESP-IDF logging with "ISR" tag
-	ESP_LOGE("ISR", "%d:%s", errCode, strError);
+	ESP_LOGE("ISR", "%d:%s", errCode, text);
 #else
 	// Use standard printf
-	std::printf("%d:%s\n", errCode, strError);
+	std::printf("%d:%s\n", errCode, text);
 #endif
 }
 
@@ -328,36 +337,41 @@ void CTraceTask::printIsrString(char *strError, int16_t errCode)
 // Interprets the raw data buffer, extracts time, error code, level, and message string.
 void CTraceTask::printString(char *data)
 {
-	// Interpret the raw data buffer
-	uint64_t *res = (uint64_t *)data;		// Time
-	int32_t *errCode = (int32_t *)&data[8]; // Error code
+	if (data == nullptr)
+		return;
+	// Interpret the raw data buffer safely without strict-aliasing UB
+	uint64_t res = 0;
+	int32_t errCode = 0;
+	std::memcpy(&res, data, sizeof(res));
+	std::memcpy(&errCode, &data[8], sizeof(errCode));
 #ifdef CONFIG_DEBUG_TRACE_ESPLOG
 	esp_log_level_t level = (esp_log_level_t)data[12]; // Log level (if using ESP_LOG)
 #endif
 	char *strError = &data[13]; // Error message string
 
 	// Format the header part
-	printHeader(*res);
+	printHeader(res);
 
 #ifdef CONFIG_DEBUG_TRACE_ESPLOG
 	// Use ESP-IDF logging with the formatted header as the tag
-	ESP_LOG_LEVEL(level, m_header, "%ld:%s", (*errCode), strError);
+	ESP_LOG_LEVEL(level, m_header, "%ld:%s", (long)errCode, strError);
 #else
 	// Use standard printf
-	std::printf(m_header);								 // Print the formatted time header
-	std::printf(": %d:%s\n", (int)(*errCode), strError); // Print error code and message
+	std::fputs(m_header, stdout);					  // Print the formatted time header
+	std::printf(": %d:%s\n", (int)errCode, strError); // Print error code and message
 #endif
 }
 
 // Prints a simple string message.
 void CTraceTask::printS(char *str)
 {
+	const char *text = (str != nullptr) ? str : "";
 #ifdef CONFIG_DEBUG_TRACE_ESPLOG
 	// Use ESP-IDF logging with "*" tag
-	ESP_LOGI("*", "%s", str);
+	ESP_LOGI("*", "%s", text);
 #else
 	// Use standard printf
-	std::printf("%s\n", str);
+	std::printf("%s\n", text);
 #endif
 }
 
@@ -365,20 +379,24 @@ void CTraceTask::printS(char *str)
 // Interprets the raw data buffer, extracts time, divisor, and description string.
 void CTraceTask::printStop(char *data)
 {
-	// Interpret the raw data buffer
-	uint64_t *x = (uint64_t *)data;	  // Time
-	int32_t *n = (int32_t *)&data[8]; // Divisor for averaging
+	if (data == nullptr)
+		return;
+	// Interpret the raw data buffer safely without strict-aliasing UB
+	uint64_t x = 0;
+	uint32_t n = 1;
+	std::memcpy(&x, data, sizeof(x));
+	std::memcpy(&n, &data[8], sizeof(n));
 	char *str = &data[12];			  // Description string
 
 	// Format the header part using time and divisor
-	printHeader(*x, *n);
+	printHeader(x, n);
 
 #ifdef CONFIG_DEBUG_TRACE_ESPLOG
 	// Use ESP-IDF logging with the formatted header as the tag
 	ESP_LOGI(m_header, "%s", str);
 #else
 	// Use standard printf
-	std::printf(m_header);	   // Print the formatted time header
+	std::fputs(m_header, stdout); // Print the formatted time header
 	std::printf(" %s\n", str); // Print the description
 #endif
 }
@@ -397,31 +415,34 @@ void CTraceTask::trace(const char *strError, int32_t errCode, esp_log_level_t le
 	if (errCode != 0x7fffffff)
 	{
 		// Calculate the required buffer size for the message body
-		int ln = 8 + 4 + 1 + 1;	 // Time (8) + Error Code (4) + Level (1) + Null terminator (1)
+		size_t ln = 8 + 4 + 1 + 1; // Time (8) + Error Code (4) + Level (1) + Null terminator (1)
+		size_t strLen = 0;
 		if (strError != nullptr) // Add length of the error string if present
 		{
-			ln += std::strlen(strError);
+			strLen = std::strlen(strError);
+			if (strLen > (UINT16_MAX - ln))
+				strLen = UINT16_MAX - ln;
+			ln += strLen;
 		}
 
 		char *str;
 		// Allocate memory for the message body and set the message ID based on reboot flag
 		if (reboot)
-			str = (char *)allocNewMsg(&msg, MSG_TRACE_STRING_REBOOT, ln);
+			str = (char *)allocNewMsg(&msg, MSG_TRACE_STRING_REBOOT, (uint16_t)ln);
 		else
-			str = (char *)allocNewMsg(&msg, MSG_TRACE_STRING, ln);
+			str = (char *)allocNewMsg(&msg, MSG_TRACE_STRING, (uint16_t)ln);
+		if (str == nullptr)
+			return;
 
 		// Copy time, error code, level, and error string into the allocated buffer
 		std::memcpy(str, &tm, 8);		   // Copy time
 		std::memcpy(&str[8], &errCode, 4); // Copy error code
 		str[12] = (uint8_t)level;		   // Copy log level
-		if (strError != nullptr)		   // Copy error message string if provided
+		if ((strError != nullptr) && (strLen > 0)) // Copy error message string if provided
 		{
-			std::strcpy(&str[13], strError);
+			std::memcpy(&str[13], strError, strLen);
 		}
-		else
-		{
-			str[ln - 1] = 0; // Ensure null termination if no string
-		}
+		str[13 + strLen] = 0; // Ensure null termination
 
 		// Send the message to the task queue
 		sendMessage(&msg, 0, true); // Timeout 0, free memory on failure
@@ -430,7 +451,7 @@ void CTraceTask::trace(const char *strError, int32_t errCode, esp_log_level_t le
 
 // Sends a trace message from an Interrupt Service Routine (ISR) to the task queue.
 // This method is marked with IRAM_ATTR for faster execution from ISR context.
-void IRAM_ATTR CTraceTask::traceFromISR(const char *strError, int16_t errCode, BaseType_t *pxHigherPriorityTaskWoken)
+void IRAM_ATTR CTraceTask::traceFromISRNonVirtual(const char *strError, int16_t errCode, BaseType_t *pxHigherPriorityTaskWoken)
 {
 	STaskMessage msg; // Message structure to send
 	// Set message ID for ISR trace
@@ -444,9 +465,23 @@ void IRAM_ATTR CTraceTask::traceFromISR(const char *strError, int16_t errCode, B
 	sendMessageFrontFromISR(&msg, pxHigherPriorityTaskWoken);
 }
 
+void IRAM_ATTR CTraceTask::traceFromISRStatic(void *ctx, const char *strError, int16_t errCode, BaseType_t *pxHigherPriorityTaskWoken)
+{
+	if (ctx != nullptr)
+		static_cast<CTraceTask *>(ctx)->traceFromISRNonVirtual(strError, errCode, pxHigherPriorityTaskWoken);
+}
+
+void IRAM_ATTR CTraceTask::traceFromISR(const char *strError, int16_t errCode, BaseType_t *pxHigherPriorityTaskWoken)
+{
+	traceFromISRNonVirtual(strError, errCode, pxHigherPriorityTaskWoken);
+}
+
 // Sends a data array trace message (version 1 - inline data) to the task queue.
 void CTraceTask::traceData(const char *strError, void *data, uint32_t size, uint16_t tp)
 {
+	if ((data == nullptr) || (size == 0))
+		return;
+
 	STaskMessage msg; // Message structure to send
 
 	// Get the current time, protected by a critical section
@@ -455,7 +490,7 @@ void CTraceTask::traceData(const char *strError, void *data, uint32_t size, uint
 	taskEXIT_CRITICAL(&mMut);
 
 	// Determine the size of each data element based on the message type
-	int sz = 1;
+	size_t sz = 1;
 	switch (tp)
 	{
 	case MSG_TRACE_INT8:
@@ -480,69 +515,76 @@ void CTraceTask::traceData(const char *strError, void *data, uint32_t size, uint
 
 	// Calculate the required buffer size for the message body
 	// Time (8) + Size (4) + Data array (size * sz) + Null terminator (1)
-	int ln = 8 + 4 + (size * sz) + 1;
+	constexpr size_t kHeaderSize = 8 + 4 + 1;
+	if (size > ((UINT16_MAX - kHeaderSize) / sz))
+		return;
+	const size_t dataBytes = (size_t)size * sz;
+	size_t ln = kHeaderSize + dataBytes;
+	size_t strLen = 0;
 	if (strError != nullptr) // Add length of the error string if present
 	{
-		ln += std::strlen(strError);
+		strLen = std::strlen(strError);
+		if (strLen > (UINT16_MAX - ln))
+			strLen = UINT16_MAX - ln;
+		ln += strLen;
 	}
 
 	// Allocate memory for the message body and set the message ID
-	char *str = (char *)allocNewMsg(&msg, tp, ln);
+	char *str = (char *)allocNewMsg(&msg, tp, (uint16_t)ln);
+	if (str == nullptr)
+		return;
 
 	// Copy time, size, data array, and error string into the allocated buffer
 	std::memcpy(str, &tm, 8);				   // Copy time
 	std::memcpy(&str[8], &size, 4);			   // Copy array size
-	std::memcpy(&str[8 + 4], data, size * sz); // Copy the data array
-	if (strError != nullptr)				   // Copy error message string if provided
+	std::memcpy(&str[8 + 4], data, dataBytes); // Copy the data array
+	if ((strError != nullptr) && (strLen > 0)) // Copy error message string if provided
 	{
-		std::strcpy(&str[8 + 4 + (size * sz)], strError);
+		std::memcpy(&str[8 + 4 + dataBytes], strError, strLen);
 	}
-	else
-	{
-		str[ln - 1] = 0; // Ensure null termination if no string
-	}
+	str[8 + 4 + dataBytes + strLen] = 0; // Ensure null termination
 
 	// Send the message to the task queue
 	sendMessage(&msg, 0, true); // Timeout 0, free memory on failure
 }
 
-// Sends a data array trace message (version 2 - indirect pointer) to the task queue.
+// Sends a large data array trace message safely by copying a truncated prefix (up to 4096 bytes)
+// instead of storing a potentially dangling raw pointer to caller memory.
 void CTraceTask::traceData2(const char *strError, void *data, uint32_t size, uint16_t tp)
 {
-	STaskMessage msg; // Message structure to send
+	if ((data == nullptr) || (size == 0))
+		return;
 
-	// Get the current time, protected by a critical section
-	taskENTER_CRITICAL(&mMut);
-	uint64_t tm = getTimer(AUTO_TIMER);
-	taskEXIT_CRITICAL(&mMut);
-
-	// Calculate the required buffer size for the message body
-	// Time (8) + Size (4) + Pointer (4) + Null terminator (1)
-	int ln = 8 + 4 + 4 + 1;
-	if (strError != nullptr) // Add length of the error string if present
+	uint16_t inlineTp = MSG_TRACE_UINT8;
+	uint32_t maxElems = 4096;
+	switch (tp)
 	{
-		ln += std::strlen(strError);
+	case MSG_TRACE2_INT8:
+		inlineTp = MSG_TRACE_INT8;
+		maxElems = 4096;
+		break;
+	case MSG_TRACE2_UINT16:
+		inlineTp = MSG_TRACE_UINT16;
+		maxElems = 2048;
+		break;
+	case MSG_TRACE2_INT16:
+		inlineTp = MSG_TRACE_INT16;
+		maxElems = 2048;
+		break;
+	case MSG_TRACE2_UINT32:
+		inlineTp = MSG_TRACE_UINT32;
+		maxElems = 1024;
+		break;
+	case MSG_TRACE2_INT32:
+		inlineTp = MSG_TRACE_INT32;
+		maxElems = 1024;
+		break;
+	default:
+		inlineTp = MSG_TRACE_UINT8;
+		maxElems = 4096;
+		break;
 	}
-
-	// Allocate memory for the message body and set the message ID
-	char *str = (char *)allocNewMsg(&msg, tp, ln);
-
-	// Copy time, size, and the *pointer* to the data into the allocated buffer
-	std::memcpy(str, &tm, 8);			// Copy time
-	std::memcpy(&str[8], &size, 4);		// Copy array size
-	std::memcpy(&str[8 + 4], &data, 4); // Copy the *address* of the data (4 bytes)
-
-	if (strError != nullptr) // Copy error message string if provided
-	{
-		std::strcpy(&str[8 + 4 + 4], strError); // String starts after time, size, and pointer (4 bytes each)
-	}
-	else
-	{
-		str[ln - 1] = 0; // Ensure null termination if no string
-	}
-
-	// Send the message to the task queue
-	sendMessage(&msg, 0, true); // Timeout 0, free memory on failure
+	traceData(strError, data, std::min<uint32_t>(size, maxElems), inlineTp);
 }
 
 // Resets the internal timer used for measuring time intervals.
@@ -566,26 +608,29 @@ void CTraceTask::stopTime(const char *str, uint32_t n)
 
 	// Calculate the required buffer size for the message body
 	// Time (8) + Divisor (4) + Null terminator (1)
-	int ln = 8 + 4 + 1;
+	size_t ln = 8 + 4 + 1;
+	size_t strLen = 0;
 	if (str != nullptr) // Add length of the description string if present
 	{
-		ln += std::strlen(str);
+		strLen = std::strlen(str);
+		if (strLen > (UINT16_MAX - ln))
+			strLen = UINT16_MAX - ln;
+		ln += strLen;
 	}
 
 	// Allocate memory for the message body and set the message ID
-	char *dt = (char *)allocNewMsg(&msg, MSG_STOP_TIME, ln);
+	char *dt = (char *)allocNewMsg(&msg, MSG_STOP_TIME, (uint16_t)ln);
+	if (dt == nullptr)
+		return;
 
 	// Copy time, divisor, and description string into the allocated buffer
 	std::memcpy(dt, &tm, 8);	// Copy time
 	std::memcpy(&dt[8], &n, 4); // Copy divisor
-	if (str != nullptr)			// Copy description string if provided
+	if ((str != nullptr) && (strLen > 0)) // Copy description string if provided
 	{
-		std::strcpy(&dt[8 + 4], str);
+		std::memcpy(&dt[8 + 4], str, strLen);
 	}
-	else
-	{
-		dt[ln - 1] = 0; // Ensure null termination if no string
-	}
+	dt[8 + 4 + strLen] = 0; // Ensure null termination
 
 	// Send the message to the task queue
 	sendMessage(&msg, 0, true); // Timeout 0, free memory on failure
@@ -596,18 +641,17 @@ void CTraceTask::log(const char *str)
 {
 	STaskMessage msg; // Message structure to send
 
-	if (str != nullptr) // If a string is provided
+	size_t strLen = (str != nullptr) ? std::strlen(str) : 0;
+	if (strLen > (UINT16_MAX - 1))
+		strLen = UINT16_MAX - 1;
+	char *dt = (char *)allocNewMsg(&msg, MSG_PRINT_STRING, (uint16_t)(strLen + 1));
+	if (dt == nullptr)
+		return;
+	if ((str != nullptr) && (strLen > 0))
 	{
-		// Allocate memory for the message body (string length + null terminator) and set the message ID
-		char *dt = (char *)allocNewMsg(&msg, MSG_PRINT_STRING, std::strlen(str) + 1);
-		std::strcpy(dt, str); // Copy the string into the allocated buffer
+		std::memcpy(dt, str, strLen);
 	}
-	else // If no string is provided
-	{
-		// Allocate memory for an empty string (just null terminator) and set the message ID
-		char *dt = (char *)allocNewMsg(&msg, MSG_PRINT_STRING, 1);
-		dt[0] = 0; // Set the null terminator
-	}
+	dt[strLen] = 0; // Set the null terminator
 
 	// Send the message to the task queue
 	sendMessage(&msg, 0, true); // Timeout 0, free memory on failure

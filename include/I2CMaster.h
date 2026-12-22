@@ -29,7 +29,7 @@ struct SI2CMaster
     int16_t i2c_scl = -1;               ///< GPIO pin number for I2C SCL line. -1 if not configured.
     int16_t count = 0;                  ///< Reference count for the number of active users of this bus.
                                         ///< Used for resource management (initialize once, deinitialize when count reaches 0).
-    i2c_master_bus_handle_t bus_handle; ///< Handle for the ESP-IDF I2C master bus instance.
+    i2c_master_bus_handle_t bus_handle = nullptr; ///< Handle for the ESP-IDF I2C master bus instance.
                                         ///< This handle is used in calls to the I2C driver functions for this bus.
 };
 

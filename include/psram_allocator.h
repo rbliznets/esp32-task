@@ -19,7 +19,7 @@
 template <typename T>
 inline T *allocPrefer(std::size_t count)
 {
-    if (count == 0)
+    if ((count == 0) || (count > (std::size_t(-1) / sizeof(T))))
         return nullptr;
 #ifdef CONFIG_SPIRAM
     return (T *)heap_caps_malloc_prefer(count * sizeof(T), 2,
@@ -82,6 +82,6 @@ public:
     bool operator==(const PsramAllocator<U>&) const noexcept { return true; }
 
     template <typename U>
-    bool operator--(const PsramAllocator<U>&) const noexcept { return false; }
+    bool operator!=(const PsramAllocator<U>&) const noexcept { return false; }
 };
 #endif

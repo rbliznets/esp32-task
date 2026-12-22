@@ -19,7 +19,7 @@ struct SADCMaster
 {
     int16_t count = 0;                    ///< Counter for the number of active users/channels for this unit.
                                           ///< Used for reference counting to manage resource allocation/deallocation.
-    adc_oneshot_unit_handle_t adc_handle; ///< Handle for the ESP-IDF ADC one-shot unit instance.
+    adc_oneshot_unit_handle_t adc_handle = nullptr; ///< Handle for the ESP-IDF ADC one-shot unit instance.
                                           ///< This handle is used in calls to the ADC driver functions for this unit.
 };
 

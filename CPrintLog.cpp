@@ -16,6 +16,8 @@
 // Method to format the log header with a timestamp
 void CPrintLog::printHeader(uint64_t time, uint32_t n)
 {
+    if (n == 0)
+        n = 1;
     // Calculate time based on the provided divisor 'n'
     uint64_t res = time / n;
 
@@ -68,6 +70,7 @@ void CPrintLog::trace(const char *strError, int32_t errCode, esp_log_level_t lev
 
 #ifdef CONFIG_DEBUG_TRACE_ESPLOG
         // If ESP_LOG_LEVEL is configured, format the message using ESP-IDF logging
+        // Note: system reboot (if requested) is handled by CTraceList::trace() after all loggers finish.
         if (reboot)
         {
             if (strError == nullptr)
@@ -78,8 +81,6 @@ void CPrintLog::trace(const char *strError, int32_t errCode, esp_log_level_t lev
             {
                 ESP_LOG_LEVEL(level, m_header, "%ld:%s abort...", errCode, strError);
             }
-            vTaskDelay(pdMS_TO_TICKS(1000));
-            esp_restart();
         }
         else
         {
@@ -94,7 +95,7 @@ void CPrintLog::trace(const char *strError, int32_t errCode, esp_log_level_t lev
         }
 #else
         // If ESP_LOG_LEVEL is not configured, format the message using std::printf
-        std::printf(m_header);
+        std::fputs(m_header, stdout);
         if (reboot)
         {
             if (strError == nullptr)
@@ -107,8 +108,6 @@ void CPrintLog::trace(const char *strError, int32_t errCode, esp_log_level_t lev
                 std::printf(": %d:%s\n", (int)errCode, strError);
                 std::printf("abort\n");
             }
-            vTaskDelay(pdMS_TO_TICKS(1000));
-            esp_restart();
         }
         else
         {
@@ -128,6 +127,8 @@ void CPrintLog::trace(const char *strError, int32_t errCode, esp_log_level_t lev
 // Overloaded trace method for logging uint8_t arrays (as hex)
 void CPrintLog::trace(const char *strError, uint8_t *data, uint32_t size)
 {
+    if ((data == nullptr) || (size == 0))
+        return;
     // Get the current timer value
     uint64_t res = getTimer();
 
@@ -139,10 +140,10 @@ void CPrintLog::trace(const char *strError, uint8_t *data, uint32_t size)
     ESP_LOG_BUFFER_HEX(m_header, data, size);
 #else
     // If ESP_LOG_LEVEL is not configured, use std::printf to print the data
-    std::printf(m_header);
-    std::printf("%s %ld:", strError, size);
+    std::fputs(m_header, stdout);
+    std::printf("%s %lu:", (strError != nullptr) ? strError : "", (unsigned long)size);
     std::printf(" 0x%02x", data[0]);
-    for (int16_t i = 1; i < size; i++)
+    for (uint32_t i = 1; i < size; i++)
     {
         std::printf(",0x%02x", data[i]);
     }
@@ -153,6 +154,8 @@ void CPrintLog::trace(const char *strError, uint8_t *data, uint32_t size)
 // Overloaded trace method for logging int8_t arrays (as decimal)
 void CPrintLog::trace(const char *strError, int8_t *data, uint32_t size)
 {
+    if ((data == nullptr) || (size == 0))
+        return;
     // Get the current timer value
     uint64_t res = getTimer();
 
@@ -164,10 +167,10 @@ void CPrintLog::trace(const char *strError, int8_t *data, uint32_t size)
     ESP_LOG_BUFFER_HEX(m_header, data, size);
 #else
     // If ESP_LOG_LEVEL is not configured, use std::printf to print the data
-    std::printf(m_header);
-    std::printf("%s %ld:", strError, size);
+    std::fputs(m_header, stdout);
+    std::printf("%s %lu:", (strError != nullptr) ? strError : "", (unsigned long)size);
     std::printf(" %d", data[0]);
-    for (int16_t i = 1; i < size; i++)
+    for (uint32_t i = 1; i < size; i++)
     {
         std::printf(",%d", data[i]);
     }
@@ -178,6 +181,8 @@ void CPrintLog::trace(const char *strError, int8_t *data, uint32_t size)
 // Overloaded trace method for logging uint16_t arrays (as hex)
 void CPrintLog::trace(const char *strError, uint16_t *data, uint32_t size)
 {
+    if ((data == nullptr) || (size == 0))
+        return;
     // Get the current timer value
     uint64_t res = getTimer();
 
@@ -190,10 +195,10 @@ void CPrintLog::trace(const char *strError, uint16_t *data, uint32_t size)
     ESP_LOG_BUFFER_HEX(m_header, data, size * 2);
 #else
     // If ESP_LOG_LEVEL is not configured, use std::printf to print the data
-    std::printf(m_header);
-    std::printf("%s %ld:", strError, size);
+    std::fputs(m_header, stdout);
+    std::printf("%s %lu:", (strError != nullptr) ? strError : "", (unsigned long)size);
     std::printf(" 0x%04x", data[0]);
-    for (int16_t i = 1; i < size; i++)
+    for (uint32_t i = 1; i < size; i++)
     {
         std::printf(",0x%04x", data[i]);
     }
@@ -204,6 +209,8 @@ void CPrintLog::trace(const char *strError, uint16_t *data, uint32_t size)
 // Overloaded trace method for logging int16_t arrays (as decimal)
 void CPrintLog::trace(const char *strError, int16_t *data, uint32_t size)
 {
+    if ((data == nullptr) || (size == 0))
+        return;
     // Get the current timer value
     uint64_t res = getTimer();
 
@@ -216,10 +223,10 @@ void CPrintLog::trace(const char *strError, int16_t *data, uint32_t size)
     ESP_LOG_BUFFER_HEX(m_header, data, size * 2);
 #else
     // If ESP_LOG_LEVEL is not configured, use std::printf to print the data
-    std::printf(m_header);
-    std::printf("%s %ld:", strError, size);
+    std::fputs(m_header, stdout);
+    std::printf("%s %lu:", (strError != nullptr) ? strError : "", (unsigned long)size);
     std::printf(" %d", (int)data[0]);
-    for (int16_t i = 1; i < size; i++)
+    for (uint32_t i = 1; i < size; i++)
     {
         std::printf(",%d", (int)data[i]);
     }
@@ -230,6 +237,8 @@ void CPrintLog::trace(const char *strError, int16_t *data, uint32_t size)
 // Overloaded trace method for logging uint32_t arrays (as hex)
 void CPrintLog::trace(const char *strError, uint32_t *data, uint32_t size)
 {
+    if ((data == nullptr) || (size == 0))
+        return;
     // Get the current timer value
     uint64_t res = getTimer();
 
@@ -242,12 +251,12 @@ void CPrintLog::trace(const char *strError, uint32_t *data, uint32_t size)
     ESP_LOG_BUFFER_HEX(m_header, data, size * 4);
 #else
     // If ESP_LOG_LEVEL is not configured, use std::printf to print the data
-    std::printf(m_header);
-    std::printf("%s %ld:", strError, size);
-    std::printf(" 0x%08x", (int)data[0]);
-    for (int16_t i = 1; i < size; i++)
+    std::fputs(m_header, stdout);
+    std::printf("%s %lu:", (strError != nullptr) ? strError : "", (unsigned long)size);
+    std::printf(" 0x%08x", (unsigned int)data[0]);
+    for (uint32_t i = 1; i < size; i++)
     {
-        std::printf(",0x%08x", (int)data[i]);
+        std::printf(",0x%08x", (unsigned int)data[i]);
     }
     std::printf("\n");
 #endif
@@ -256,6 +265,8 @@ void CPrintLog::trace(const char *strError, uint32_t *data, uint32_t size)
 // Overloaded trace method for logging int32_t arrays (as decimal)
 void CPrintLog::trace(const char *strError, int32_t *data, uint32_t size)
 {
+    if ((data == nullptr) || (size == 0))
+        return;
     // Get the current timer value
     uint64_t res = getTimer();
 
@@ -268,10 +279,10 @@ void CPrintLog::trace(const char *strError, int32_t *data, uint32_t size)
     ESP_LOG_BUFFER_HEX(m_header, data, size * 4);
 #else
     // If ESP_LOG_LEVEL is not configured, use std::printf to print the data
-    std::printf(m_header);
-    std::printf("%s %ld:", strError, size);
+    std::fputs(m_header, stdout);
+    std::printf("%s %lu:", (strError != nullptr) ? strError : "", (unsigned long)size);
     std::printf(" %d", (int)data[0]);
-    for (int16_t i = 1; i < size; i++)
+    for (uint32_t i = 1; i < size; i++)
     {
         std::printf(",%d", (int)data[i]);
     }
@@ -288,12 +299,13 @@ void CPrintLog::stopTime(const char *str, uint32_t n)
     // Format the log header with the timestamp and divisor 'n'
     printHeader(res, n);
 
+    const char *text = (str != nullptr) ? str : "";
 #ifdef CONFIG_DEBUG_TRACE_ESPLOG
     // If ESP_LOG_LEVEL is configured, print the timing message using ESP-IDF logging
-    ESP_LOGI(m_header, "%s", str);
+    ESP_LOGI(m_header, "%s", text);
 #else
     // If ESP_LOG_LEVEL is not configured, use std::printf to print the message
-    std::printf(m_header);
-    std::printf(" %s\n", str);
+    std::fputs(m_header, stdout);
+    std::printf(" %s\n", text);
 #endif
 }

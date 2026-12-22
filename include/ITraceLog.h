@@ -48,6 +48,12 @@ protected:
 	};
 
 public:
+	/// Direct IRAM-safe ISR trace function pointer (avoids Flash vtable lookup from ISR).
+	using TraceFromISRFn = void (*)(void *ctx, const char *strError, int16_t errCode, BaseType_t *pxHigherPriorityTaskWoken);
+
+	/// Return an IRAM-safe static ISR handler if supported, or nullptr. Called only in task context.
+	virtual TraceFromISRFn getIsrTraceHandler() const { return nullptr; }
+
 	/// Constructor.
 	/// @details Initializes the internal time marker `mTime` to 0.
 	ITraceLog() : mTime{0} {};

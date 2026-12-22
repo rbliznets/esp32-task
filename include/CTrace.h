@@ -15,10 +15,12 @@
 
 #include "sdkconfig.h" // Include configuration header (likely for ESP-IDF)
 #include <stdint.h>	   // Include standard integer types
+#include <type_traits> // Include for std::is_base_of_v, std::remove_reference_t
 #include "ITraceLog.h" // Include interface definition for trace loggers
 #include "CLock.h"	   // Include locking/synchronization mechanism
 #include <list>		   // Include standard list container for managing loggers
 #include "esp_log.h"   // Include ESP-IDF logging library
+#include "esp_system.h" // Include for esp_restart
 
 #ifdef CONFIG_COMPILER_CXX_RTTI
 #include <typeinfo> // Include for runtime type information (RTTI) if enabled
@@ -66,10 +68,11 @@
 	\param[in] code Value to print.
 */
 #define THEX(str, code)             \
+	do                              \
 	{                               \
-		auto x = code;              \
-		traceLog.trace(str, &x, 1); \
-	}
+		auto x = (code);            \
+		traceLog.trace((str), &x, 1); \
+	} while (0)
 
 /// Main trace method from interrupt
 /*!
@@ -116,10 +119,10 @@
 #define REMOVELOG(log) traceLog.remove(log)
 
 /// Clear the list of tracers
-#define CLEARLOGS() traceLog.clear();
+#define CLEARLOGS() do { traceLog.clear(); } while (0)
 
 /// Initialize trace system
-#define INIT_TRACE() traceLog.init();
+#define INIT_TRACE() do { traceLog.init(); } while (0)
 
 #ifdef CONFIG_COMPILER_CXX_RTTI
 /// Print error from a class method using RTTI for the logger name.
@@ -128,11 +131,12 @@
 	\param[in] x Error code.
 */
 #define TRACE_ERROR(s, x)                                       \
+	do                                                          \
 	{                                                           \
-		if (std::is_base_of_v<ITraceLog, typeof(*this)>)        \
-			ESP_LOGE(typeid(*this).name(), "%s: %d", s, x);     \
-		traceLog.trace((char *)s, x, ESP_LOG_ERROR, false); \
-	}
+		if constexpr (std::is_base_of_v<ITraceLog, std::remove_reference_t<decltype(*this)>>) \
+			ESP_LOGE(typeid(*this).name(), "%s: %d", (s), (int)(x)); \
+		traceLog.trace((const char *)(s), (x), ESP_LOG_ERROR, false); \
+	} while (0)
 
 /// Print warning from a class method using RTTI for the logger name.
 /*!
@@ -140,11 +144,12 @@
 	\param[in] x Error code.
 */
 #define TRACE_WARNING(s, x)                                    \
+	do                                                         \
 	{                                                          \
-		if (std::is_base_of_v<ITraceLog, typeof(*this)>)       \
-			ESP_LOGW(typeid(*this).name(), "%s: %d", s, x);    \
-		traceLog.trace((char *)s, x, ESP_LOG_WARN, false); \
-	}
+		if constexpr (std::is_base_of_v<ITraceLog, std::remove_reference_t<decltype(*this)>>) \
+			ESP_LOGW(typeid(*this).name(), "%s: %d", (s), (int)(x)); \
+		traceLog.trace((const char *)(s), (x), ESP_LOG_WARN, false); \
+	} while (0)
 #else
 /// Print error from a class method without RTTI, uses a generic name.
 /*!
@@ -152,11 +157,12 @@
 	\param[in] x Error code.
 */
 #define TRACE_ERROR(s, x)                                       \
+	do                                                          \
 	{                                                           \
-		if (std::is_base_of_v<ITraceLog, typeof(*this)>)        \
-			ESP_LOGE("Trace", "%s: %d", s, x);                  \
-		traceLog.trace((char *)s, x, ESP_LOG_ERROR, false); \
-	}
+		if constexpr (std::is_base_of_v<ITraceLog, std::remove_reference_t<decltype(*this)>>) \
+			ESP_LOGE("Trace", "%s: %d", (s), (int)(x));         \
+		traceLog.trace((const char *)(s), (x), ESP_LOG_ERROR, false); \
+	} while (0)
 
 /// Print warning from a class method without RTTI, uses a generic name.
 /*!
@@ -164,37 +170,70 @@
 	\param[in] x Error code.
 */
 #define TRACE_WARNING(s, x)                                    \
+	do                                                         \
 	{                                                          \
-		if (std::is_base_of_v<ITraceLog, typeof(*this)>)       \
-			ESP_LOGW("Trace", "%s: %d", s, x);                 \
-		traceLog.trace((char *)s, x, ESP_LOG_WARN, false); \
-	}
+		if constexpr (std::is_base_of_v<ITraceLog, std::remove_reference_t<decltype(*this)>>) \
+			ESP_LOGW("Trace", "%s: %d", (s), (int)(x));        \
+		traceLog.trace((const char *)(s), (x), ESP_LOG_WARN, false); \
+	} while (0)
 #endif
 
 #else // CONFIG_DEBUG_CODE is not defined
 
 // Define empty macros if debugging is disabled to avoid overhead
-#define LOG(str)
-#define PRINT(str)
+#define LOG(str) do {} while (0)
+#define PRINT(str) do {} while (0)
 
 // Use ESP_LOG directly if global tracing is disabled
-#define TRACE(str, code, reboot) ESP_LOGI("*", "%d: %s", code, str)
-#define TRACE_W(str, code, reboot) ESP_LOGW("*", "%d: %s", code, str)
-#define TRACE_E(str, code, reboot) ESP_LOGE("*", "%d: %s", code, str)
-#define TDEC(str, code) ESP_LOGI("*", "%d: %s", code, str)
-#define THEX(str, code) ESP_LOGI("*", "0x%x: %s", code, str)
-#define TRACE_FROM_ISR(str, code, pxHigherPriorityTaskWoken)		   // No-op for ISR
-#define TRACEDATA(str, data, size) ESP_LOG_BUFFER_HEX("*", data, size) // Use ESP buffer logging
+#define TRACE(str, code, reboot)                             \
+	do                                                       \
+	{                                                        \
+		ESP_LOGI("*", "%ld: %s", (long)(code), (str));       \
+		if (reboot)                                          \
+		{                                                    \
+			vTaskDelay(pdMS_TO_TICKS(1000));                 \
+			esp_restart();                                   \
+		}                                                    \
+	} while (0)
+#define TRACE_W(str, code, reboot)                           \
+	do                                                       \
+	{                                                        \
+		ESP_LOGW("*", "%ld: %s", (long)(code), (str));       \
+		if (reboot)                                          \
+		{                                                    \
+			vTaskDelay(pdMS_TO_TICKS(1000));                 \
+			esp_restart();                                   \
+		}                                                    \
+	} while (0)
+#define TRACE_E(str, code, reboot)                           \
+	do                                                       \
+	{                                                        \
+		ESP_LOGE("*", "%ld: %s", (long)(code), (str));       \
+		if (reboot)                                          \
+		{                                                    \
+			vTaskDelay(pdMS_TO_TICKS(1000));                 \
+			esp_restart();                                   \
+		}                                                    \
+	} while (0)
+#define TDEC(str, code) do { ESP_LOGI("*", "%ld: %s", (long)(code), (str)); } while (0)
+#define THEX(str, code) do { ESP_LOGI("*", "0x%lx: %s", (unsigned long)(code), (str)); } while (0)
+#define TRACE_FROM_ISR(str, code, pxHigherPriorityTaskWoken) do {} while (0) // No-op for ISR
+#define TRACEDATA(str, data, size)                                                            \
+	do                                                                                        \
+	{                                                                                         \
+		if (((data) != nullptr) && ((size) > 0))                                              \
+			ESP_LOG_BUFFER_HEX((str) ? (str) : "*", (data), (size) * sizeof(*(data)));        \
+	} while (0)
 
-#define STARTTIMESHOT()
-#define STOPTIMESHOT(str)
-#define STOPTIME(str, N)
+#define STARTTIMESHOT() do {} while (0)
+#define STOPTIMESHOT(str) do {} while (0)
+#define STOPTIME(str, N) do {} while (0)
 
-#define ADDLOG(log)
-#define REMOVELOG(log)
-#define CLEARLOGS()
+#define ADDLOG(log) do {} while (0)
+#define REMOVELOG(log) do {} while (0)
+#define CLEARLOGS() do {} while (0)
 
-#define INIT_TRACE()
+#define INIT_TRACE() do {} while (0)
 
 #ifdef CONFIG_COMPILER_CXX_RTTI
 /// Print error from a class method (when global tracing is disabled) using RTTI.
@@ -202,28 +241,28 @@
 	\param[in] s Error message string.
 	\param[in] x Error code.
 */
-#define TRACE_ERROR(s, x) ESP_LOGE(typeid(*this).name(), "%s: %d", s, x)
+#define TRACE_ERROR(s, x) do { ESP_LOGE(typeid(*this).name(), "%s: %d", (s), (int)(x)); } while (0)
 
 /// Print warning from a class method (when global tracing is disabled) using RTTI.
 /*!
 	\param[in] s Error message string.
 	\param[in] x Error code.
 */
-#define TRACE_WARNING(s, x) ESP_LOGW(typeid(*this).name(), "%s: %d", s, x)
+#define TRACE_WARNING(s, x) do { ESP_LOGW(typeid(*this).name(), "%s: %d", (s), (int)(x)); } while (0)
 #else
 /// Print error from a class method (when global tracing is disabled) without RTTI.
 /*!
 	\param[in] s Error message string.
 	\param[in] x Error code.
 */
-#define TRACE_ERROR(s, x) ESP_LOGE("Trace", "%s: %d", s, x)
+#define TRACE_ERROR(s, x) do { ESP_LOGE("Trace", "%s: %d", (s), (int)(x)); } while (0)
 
 /// Print warning from a class method (when global tracing is disabled) without RTTI.
 /*!
 	\param[in] s Error message string.
 	\param[in] x Error code.
 */
-#define TRACE_WARNING(s, x) ESP_LOGW("Trace", "%s: %d", s, x)
+#define TRACE_WARNING(s, x) do { ESP_LOGW("Trace", "%s: %d", (s), (int)(x)); } while (0)
 #endif
 #endif // CONFIG_DEBUG_CODE
 
@@ -236,8 +275,20 @@
 class CTraceList : public ITraceLog, public CLock
 {
 protected:
+	struct SIsrLogger
+	{
+		ITraceLog *logger;
+		ITraceLog::TraceFromISRFn fn;
+	};
+	static constexpr size_t MAX_ISR_LOGGERS = 8;
+
 	/// List of registered tracer/loggers (pointers to ITraceLog).
 	std::list<ITraceLog *> m_list;
+
+	/// Spinlock-protected array of IRAM-safe ISR trace handlers (no std::list / Flash vtable in ISR).
+	portMUX_TYPE mIsrMux = portMUX_INITIALIZER_UNLOCKED;
+	SIsrLogger mIsrLoggers[MAX_ISR_LOGGERS] = {};
+	size_t mIsrLoggerCount = 0;
 
 public:
 	/// Constructor

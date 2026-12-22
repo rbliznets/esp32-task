@@ -52,5 +52,7 @@ public:
 	/// @details Initializes the base class. The mutex handle (mMutex) remains nullptr
 	///          and must be set by the derived class or external initialization code.
 	CLock(bool internal = false);
+	CLock(const CLock &) = delete;
+	CLock &operator=(const CLock &) = delete;
 	virtual ~CLock();
 };

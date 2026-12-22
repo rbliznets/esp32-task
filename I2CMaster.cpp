@@ -11,9 +11,11 @@
 */
 
 #include "I2CMaster.h"
+#include "freertos/FreeRTOS.h"
 #include "esp_log.h"
 
 static const char *TAG = "I2CMaster"; // Tag for logging
+static portMUX_TYPE sI2cInstanceMux = portMUX_INITIALIZER_UNLOCKED;
 
 I2CMaster *I2CMaster::theSingleInstance = nullptr; // The single instance of the class
 
@@ -31,25 +33,50 @@ I2CMaster::~I2CMaster()
 // Method to get the single instance of the class (Singleton)
 I2CMaster *I2CMaster::Instance()
 {
+    portENTER_CRITICAL(&sI2cInstanceMux);
+    I2CMaster *inst = theSingleInstance;
+    portEXIT_CRITICAL(&sI2cInstanceMux);
+    if (inst != nullptr)
+        return inst;
+
+    I2CMaster *candidate = new I2CMaster();
+    portENTER_CRITICAL(&sI2cInstanceMux);
     if (theSingleInstance == nullptr)
     {
-        theSingleInstance = new I2CMaster(); // Create the single instance if it doesn't exist
+        theSingleInstance = candidate;
+        candidate = nullptr;
     }
-    return theSingleInstance; // Return the single instance
+    inst = theSingleInstance;
+    portEXIT_CRITICAL(&sI2cInstanceMux);
+
+    delete candidate;
+    return inst; // Return the single instance
 }
 
 // Method to free resources and delete the class instance
 void I2CMaster::free()
 {
-    if (theSingleInstance != nullptr)
+    portENTER_CRITICAL(&sI2cInstanceMux);
+    I2CMaster *inst = theSingleInstance;
+    theSingleInstance = nullptr;
+    portEXIT_CRITICAL(&sI2cInstanceMux);
+
+    if (inst != nullptr)
     {
         // Iterate through all possible I2C buses and release them
         for (int16_t i = 0; i < I2C_NUM_MAX; i++)
         {
-            theSingleInstance->release(i); // Release each I2C bus
+            for (;;)
+            {
+                inst->lock();
+                bool active = (inst->m_i2c[i].count > 0);
+                inst->unlock();
+                if (!active)
+                    break;
+                inst->release(i); // Release each I2C bus
+            }
         }
-        delete theSingleInstance;    // Delete the singleton instance
-        theSingleInstance = nullptr; // Nullify the instance pointer
+        delete inst; // Delete the singleton instance
     }
 }
 
@@ -60,15 +87,26 @@ bool I2CMaster::init(int16_t i2c_num, int16_t i2c_sda, int16_t i2c_scl)
     assert(i2c_num >= 0 && i2c_num < I2C_NUM_MAX);
     assert(i2c_sda >= 0 && i2c_sda < GPIO_NUM_MAX);
     assert(i2c_scl >= 0 && i2c_scl < GPIO_NUM_MAX);
+    if ((i2c_num < 0) || (i2c_num >= I2C_NUM_MAX) ||
+        (i2c_sda < 0) || (i2c_sda >= GPIO_NUM_MAX) ||
+        (i2c_scl < 0) || (i2c_scl >= GPIO_NUM_MAX))
+    {
+        return false;
+    }
 
+    lock();
     // Check if the specified I2C bus is already initialized (pins already set)
     if ((m_i2c[i2c_num].i2c_sda >= 0) || (m_i2c[i2c_num].i2c_scl >= 0))
+    {
+        unlock();
         return false; // Initialization failed, bus already initialized
+    }
 
     // Store the SDA and SCL pin numbers for the specified I2C bus
     m_i2c[i2c_num].i2c_sda = i2c_sda;
     m_i2c[i2c_num].i2c_scl = i2c_scl;
     m_i2c[i2c_num].count = 0; // Reset the usage counter
+    unlock();
     return true;              // Initialization successful
 }
 
@@ -77,12 +115,17 @@ bool I2CMaster::take(int16_t i2c_num)
 {
     // Assert that the I2C bus number is valid
     assert(i2c_num >= 0 && i2c_num < I2C_NUM_MAX);
+    if ((i2c_num < 0) || (i2c_num >= I2C_NUM_MAX))
+        return false;
+
+    lock(); // Lock access to the shared resource (m_i2c array and bus_handle)
 
     // Check if the specified I2C bus has been initialized (pins set via init())
     if ((m_i2c[i2c_num].i2c_sda < 0) || (m_i2c[i2c_num].i2c_scl < 0))
+    {
+        unlock();
         return false; // Cannot take, bus not initialized
-
-    lock(); // Lock access to the shared resource (m_i2c array and bus_handle)
+    }
 
     // Check if this is the first time the bus is being taken (count == 0)
     if (m_i2c[i2c_num].count == 0)
@@ -96,13 +139,17 @@ bool I2CMaster::take(int16_t i2c_num)
             .glitch_ignore_cnt = 7,                           // Glitch filter count
             .intr_priority = 0,                               // Interrupt priority
             .trans_queue_depth = 0,                           // Transaction queue depth
-            .flags = {1, 0}                                   // Flags (enable, disable internal pullup)
+            .flags = {
+                .enable_internal_pullup = 1,
+                .allow_pd = 0,
+            }
         };
 
         // Initialize the I2C master bus using ESP-IDF API
         esp_err_t err = i2c_new_master_bus(&i2c_mst_config, &m_i2c[i2c_num].bus_handle);
         if (err != ESP_OK)
         {
+            m_i2c[i2c_num].bus_handle = nullptr;
             unlock();                                    // Unlock before returning failure
             ESP_LOGE(TAG, "Init I2C%d failed", i2c_num); // Log error
             return false;                                // Initialization failed
@@ -118,15 +165,20 @@ bool I2CMaster::probe(int16_t i2c_num, uint16_t address, int timeout_ms)
 {
     // Assert that the I2C bus number is valid
     assert(i2c_num >= 0 && i2c_num < I2C_NUM_MAX);
-
-    // Check if the specified I2C bus has been initialized (pins set via init())
-    if ((m_i2c[i2c_num].i2c_sda < 0) || (m_i2c[i2c_num].i2c_scl < 0))
-        return false; // Cannot probe, bus not initialized
+    if ((i2c_num < 0) || (i2c_num >= I2C_NUM_MAX))
+        return false;
 
     lock(); // Lock access to the shared resource (bus_handle)
 
+    // Check if the specified I2C bus has been initialized (pins set via init())
+    if ((m_i2c[i2c_num].i2c_sda < 0) || (m_i2c[i2c_num].i2c_scl < 0))
+    {
+        unlock();
+        return false; // Cannot probe, bus not initialized
+    }
+
     // Check if the bus handle exists (bus is taken/active)
-    if (m_i2c[i2c_num].count != 0)
+    if ((m_i2c[i2c_num].count > 0) && (m_i2c[i2c_num].bus_handle != nullptr))
     {
         // Probe the I2C bus for a device at the given address using ESP-IDF API.
         // The timeout is bounded: with -1 a stuck bus would block here forever while holding the lock.
@@ -152,15 +204,21 @@ bool I2CMaster::add(int16_t i2c_num, const i2c_device_config_t *dev_config, i2c_
     // Assert that the I2C bus number is valid and device config is not null
     assert(i2c_num >= 0 && i2c_num < I2C_NUM_MAX);
     assert(dev_config != nullptr);
-
-    // Check if the specified I2C bus has been initialized (pins set via init())
-    if ((m_i2c[i2c_num].i2c_sda < 0) || (m_i2c[i2c_num].i2c_scl < 0))
-        return false; // Cannot add device, bus not initialized
+    assert(ret_handle != nullptr);
+    if ((i2c_num < 0) || (i2c_num >= I2C_NUM_MAX) || (dev_config == nullptr) || (ret_handle == nullptr))
+        return false;
 
     lock(); // Lock access to the shared resource (bus_handle)
 
+    // Check if the specified I2C bus has been initialized (pins set via init())
+    if ((m_i2c[i2c_num].i2c_sda < 0) || (m_i2c[i2c_num].i2c_scl < 0))
+    {
+        unlock();
+        return false; // Cannot add device, bus not initialized
+    }
+
     // Check if the bus handle exists (bus is taken/active)
-    if (m_i2c[i2c_num].count != 0)
+    if ((m_i2c[i2c_num].count > 0) && (m_i2c[i2c_num].bus_handle != nullptr))
     {
         // Add the device to the I2C master bus using ESP-IDF API
         esp_err_t err = i2c_master_bus_add_device(m_i2c[i2c_num].bus_handle, dev_config, ret_handle);
@@ -185,19 +243,22 @@ void I2CMaster::release(int16_t i2c_num)
 {
     // Assert that the I2C bus number is valid
     assert(i2c_num >= 0 && i2c_num < I2C_NUM_MAX);
+    if ((i2c_num < 0) || (i2c_num >= I2C_NUM_MAX))
+        return;
 
     lock(); // Lock access to the shared resource (m_i2c array and bus_handle)
 
     // Check if the bus is currently taken (count > 0)
-    if (m_i2c[i2c_num].count != 0)
+    if (m_i2c[i2c_num].count > 0)
     {
         m_i2c[i2c_num].count--; // Decrement the usage counter
 
         // Check if this was the last user of the bus (count reached 0)
-        if (m_i2c[i2c_num].count == 0)
+        if ((m_i2c[i2c_num].count == 0) && (m_i2c[i2c_num].bus_handle != nullptr))
         {
             // Delete the I2C master bus handle using ESP-IDF API as it's no longer needed
             esp_err_t err = i2c_del_master_bus(m_i2c[i2c_num].bus_handle);
+            m_i2c[i2c_num].bus_handle = nullptr;
             if (err != ESP_OK)
             {
                 ESP_LOGE(TAG, "Delete I2C%d failed", i2c_num); // Log error

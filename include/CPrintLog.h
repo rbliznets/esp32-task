@@ -101,7 +101,7 @@ public:
 	inline void log(const char *str) override
 	{
 		if (str != nullptr)
-			std::printf(str); // Print the message if it's not nullptr
-		std::printf("\n");	  // Always print a newline
+			std::fputs(str, stdout); // Print the message safely without format string interpretation
+		std::putchar('\n');			 // Always print a newline
 	};
 };

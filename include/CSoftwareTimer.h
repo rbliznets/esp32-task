@@ -47,13 +47,13 @@ protected:
 	uint16_t mTimerCmd;
 
 	/// Task handle for the task to be notified upon timer expiration.
-	TaskHandle_t mTaskToNotify;
+	TaskHandle_t mTaskToNotify = nullptr;
 
 	/// Pointer to the CBaseTask instance to which a message will be sent upon timer expiration.
 	CBaseTask *mTask = nullptr;
 
 	/// Specifies the method of communication upon timer expiration (Notify, SendBack, SendFront).
-	ETimerEvent mEventType;
+	ETimerEvent mEventType = ETimerEvent::Notify;
 
 	/// Timer event handler callback.
 	/// @details This static function is registered with the FreeRTOS timer system.
@@ -63,7 +63,7 @@ protected:
 
 	/// Function called when a timer event occurs.
 	/// @details Handles sending the notification or message based on `mEventType`.
-	inline void timer();
+	void timer(ETimerEvent eventType, CBaseTask *task, TaskHandle_t taskToNotify, uint8_t notifyBit, uint16_t timerCmd);
 
 public:
 	/// Constructor.
@@ -71,6 +71,8 @@ public:
 	/// @param[in] xNotifyBit Notification bit number (0-31) for task notifications.
 	/// @param[in] timerCmd Command ID number used when sending messages (default 10000).
 	CSoftwareTimer(uint8_t xNotifyBit, uint16_t timerCmd = 10000);
+	CSoftwareTimer(const CSoftwareTimer &) = delete;
+	CSoftwareTimer &operator=(const CSoftwareTimer &) = delete;
 
 	/// Destructor.
 	/// @details Stops and deletes the underlying FreeRTOS timer.
@@ -102,6 +104,6 @@ public:
 	/// @return true if the timer is active (running), false otherwise.
 	inline bool isRun()
 	{
-		return xTimerIsTimerActive(mTimerHandle) == pdTRUE;
+		return (mTimerHandle != nullptr) && (xTimerIsTimerActive(mTimerHandle) == pdTRUE);
 	};
 };

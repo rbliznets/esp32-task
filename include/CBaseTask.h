@@ -57,6 +57,9 @@ private:
 	/// Published after run(), watchdog removal and queue cleanup; not a task-deletion flag.
 	std::atomic<bool> mRunFinished{false};
 
+	/// Counter of dropped messages (queue full, not initialized, or notify failed).
+	std::atomic<uint32_t> mDroppedMessages{0};
+
 protected:
 	/// FreeRTOS task handle for this instance.
 	TaskHandle_t mTaskHandle = nullptr;
@@ -181,9 +184,12 @@ public:
 	/// Check if the task is running.
 	/// @details A task is considered running if its message queue handle is valid.
 	/// @return true if the task is running (mTaskQueue is not nullptr), false otherwise.
-	inline bool isRun() { return mTaskQueue != nullptr; };
+	inline bool isRun() { return __atomic_load_n(&mTaskQueue, __ATOMIC_ACQUIRE) != nullptr; };
 
 	/// Get the FreeRTOS task handle.
 	/// @return The TaskHandle_t associated with this task instance.
-	inline TaskHandle_t getTask() { return mTaskHandle; };
+	inline TaskHandle_t getTask() { return __atomic_load_n(&mTaskHandle, __ATOMIC_ACQUIRE); };
+
+	/// Get count of dropped messages for diagnostics.
+	inline uint32_t getDroppedMessages() const { return mDroppedMessages.load(std::memory_order_relaxed); };
 };

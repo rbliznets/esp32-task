@@ -27,26 +27,25 @@ static const char *TAG = "TraceList";
 /**
  * \brief Constructor for the CTraceList class.
  * \details Initializes the base ITraceLog and CLock classes.
- *          Creates a binary semaphore (mutex) for thread safety.
- *          Calls esp_timer_early_init() for timer initialization.
+ *          Creates a FreeRTOS mutex for thread safety.
  */
 CTraceList::CTraceList() : ITraceLog(), CLock()
 {
-	if (esp_timer_early_init() != ESP_OK)
-	{
-		ESP_LOGE(TAG, "esp_timer_early_init error");
-	}
-	vSemaphoreCreateBinary(mMutex);
+	mMutex = xSemaphoreCreateMutex();
 }
 
 /**
  * \brief Destructor for the CTraceList class.
- * \details Clears the logger list and deletes the binary semaphore (mutex).
+ * \details Clears the logger list and deletes the mutex.
  */
 CTraceList::~CTraceList()
 {
 	clear();
-	vSemaphoreDelete(mMutex);
+	if (mMutex != nullptr)
+	{
+		vSemaphoreDelete(mMutex);
+		mMutex = nullptr;
+	}
 }
 
 /**
@@ -78,6 +77,9 @@ void CTraceList::clear()
 {
 	lock();
 	m_list.clear(); // Assumes m_list is a container like std::list<ITraceLog*>
+	portENTER_CRITICAL(&mIsrMux);
+	mIsrLoggerCount = 0;
+	portEXIT_CRITICAL(&mIsrMux);
 	unlock();
 }
 
@@ -117,9 +119,19 @@ void CTraceList::trace(const char *strError, int32_t errCode, esp_log_level_t le
  */
 void IRAM_ATTR CTraceList::traceFromISR(const char *strError, int16_t errCode, BaseType_t *pxHigherPriorityTaskWoken)
 {
-	for (auto &x : m_list) // Iterate through the list of loggers
+	SIsrLogger snapshot[MAX_ISR_LOGGERS];
+	size_t count = 0;
+	portENTER_CRITICAL_ISR(&mIsrMux);
+	count = mIsrLoggerCount;
+	for (size_t i = 0; i < count; ++i)
 	{
-		x->traceFromISR(strError, errCode, pxHigherPriorityTaskWoken); // Call traceFromISR on each logger
+		snapshot[i] = mIsrLoggers[i];
+	}
+	portEXIT_CRITICAL_ISR(&mIsrMux);
+
+	for (size_t i = 0; i < count; ++i)
+	{
+		snapshot[i].fn(snapshot[i].logger, strError, errCode, pxHigherPriorityTaskWoken);
 	}
 }
 
@@ -286,8 +298,29 @@ void CTraceList::stopTime(const char *str, uint32_t n)
  */
 void CTraceList::add(ITraceLog *log)
 {
+	if (log == nullptr)
+		return;
 	lock();
 	m_list.push_back(log); // Assumes m_list supports push_back
+	ITraceLog::TraceFromISRFn fn = log->getIsrTraceHandler();
+	if (fn != nullptr)
+	{
+		portENTER_CRITICAL(&mIsrMux);
+		bool exists = false;
+		for (size_t i = 0; i < mIsrLoggerCount; ++i)
+		{
+			if (mIsrLoggers[i].logger == log)
+			{
+				exists = true;
+				break;
+			}
+		}
+		if (!exists && (mIsrLoggerCount < MAX_ISR_LOGGERS))
+		{
+			mIsrLoggers[mIsrLoggerCount++] = {log, fn};
+		}
+		portEXIT_CRITICAL(&mIsrMux);
+	}
 	unlock();
 }
 
@@ -300,5 +333,18 @@ void CTraceList::remove(ITraceLog *log)
 {
 	lock();
 	m_list.remove(log); // Assumes m_list supports remove
+	portENTER_CRITICAL(&mIsrMux);
+	for (size_t i = 0; i < mIsrLoggerCount;)
+	{
+		if (mIsrLoggers[i].logger == log)
+		{
+			mIsrLoggers[i] = mIsrLoggers[--mIsrLoggerCount];
+		}
+		else
+		{
+			++i;
+		}
+	}
+	portEXIT_CRITICAL(&mIsrMux);
 	unlock();
 }
