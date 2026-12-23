@@ -206,7 +206,7 @@ public:
 	void traceFromISRNonVirtual(const char *strError, int16_t errCode, BaseType_t *pxHigherPriorityTaskWoken);
 
 	/// Static IRAM-safe entry point registered with CTraceList in task context.
-	static void traceFromISRStatic(void *ctx, const char *strError, int16_t errCode, BaseType_t *pxHigherPriorityTaskWoken);
+	static void traceFromISRStatic(ITraceLog *logger, const char *strError, int16_t errCode, BaseType_t *pxHigherPriorityTaskWoken);
 
 	TraceFromISRFn getIsrTraceHandler() const override { return &CTraceTask::traceFromISRStatic; }
 

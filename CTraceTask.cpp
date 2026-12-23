@@ -465,10 +465,10 @@ void IRAM_ATTR CTraceTask::traceFromISRNonVirtual(const char *strError, int16_t 
 	sendMessageFrontFromISR(&msg, pxHigherPriorityTaskWoken);
 }
 
-void IRAM_ATTR CTraceTask::traceFromISRStatic(void *ctx, const char *strError, int16_t errCode, BaseType_t *pxHigherPriorityTaskWoken)
+void IRAM_ATTR CTraceTask::traceFromISRStatic(ITraceLog *logger, const char *strError, int16_t errCode, BaseType_t *pxHigherPriorityTaskWoken)
 {
-	if (ctx != nullptr)
-		static_cast<CTraceTask *>(ctx)->traceFromISRNonVirtual(strError, errCode, pxHigherPriorityTaskWoken);
+	if (logger != nullptr)
+		static_cast<CTraceTask *>(logger)->traceFromISRNonVirtual(strError, errCode, pxHigherPriorityTaskWoken);
 }
 
 void IRAM_ATTR CTraceTask::traceFromISR(const char *strError, int16_t errCode, BaseType_t *pxHigherPriorityTaskWoken)
