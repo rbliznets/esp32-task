@@ -1,6 +1,7 @@
 #pragma once
 #include "sdkconfig.h" // Include configuration header (likely for ESP-IDF)
 #include <cstddef>
+#include <new>
 #include "esp_heap_caps.h"
 
 /// Выделить массив из count элементов, предпочитая внутреннюю память.
@@ -39,6 +40,55 @@ inline void freePrefer(void *p)
 {
     heap_caps_free(p);
 }
+
+/// Аллокатор STL-контейнеров: узлы сначала в PSRAM, при её нехватке - во внутренней RAM.
+/*!
+    Отличие от PsramAllocator: при исчерпании PSRAM не бросает bad_alloc, а берёт внутреннюю
+    RAM. Без CONFIG_SPIRAM работает как heap_caps_malloc(MALLOC_CAP_INTERNAL).
+    Узлы контейнера не читаются из IRAM-обработчиков и не используются DMA, поэтому PSRAM
+    допустима. Учтите: во время записи flash кэш выключен и PSRAM недоступна - обращение к
+    контейнеру в этот момент недопустимо (как и к остальным данным в PSRAM).
+*/
+template <typename T>
+class PreferPsramAllocator
+{
+public:
+    using value_type = T;
+
+    PreferPsramAllocator() noexcept = default;
+
+    template <typename U>
+    PreferPsramAllocator(const PreferPsramAllocator<U> &) noexcept {}
+
+    T *allocate(std::size_t n)
+    {
+        if (n == 0)
+            return nullptr;
+        if (n > std::size_t(-1) / sizeof(T))
+            throw std::bad_alloc();
+#ifdef CONFIG_SPIRAM
+        void *p = heap_caps_malloc_prefer(n * sizeof(T), 2,
+                                          MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT,
+                                          MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+#else
+        void *p = heap_caps_malloc(n * sizeof(T), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+#endif
+        if (p == nullptr)
+            throw std::bad_alloc();
+        return static_cast<T *>(p);
+    }
+
+    void deallocate(T *p, std::size_t) noexcept
+    {
+        heap_caps_free(p);
+    }
+
+    template <typename U>
+    bool operator==(const PreferPsramAllocator<U> &) const noexcept { return true; }
+
+    template <typename U>
+    bool operator!=(const PreferPsramAllocator<U> &) const noexcept { return false; }
+};
 
 //std::list<int, PsramAllocator<int>> my_psram_list;
 
