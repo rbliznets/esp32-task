@@ -199,6 +199,7 @@ bool ADCMaster::read(adc_unit_t adc_num, adc_channel_t channel, int &value)
     }
 
     constexpr int kMaxTimeoutRetries = 10;
+    const TickType_t slowRetryDelay = pdMS_TO_TICKS(5);
     for (int attempt = 0; attempt < kMaxTimeoutRetries; ++attempt)
     {
         lock();
@@ -218,7 +219,11 @@ bool ADCMaster::read(adc_unit_t adc_num, adc_channel_t channel, int &value)
         if (err == ESP_ERR_TIMEOUT)
         {
             ESP_LOGW(TAG, "adc_oneshot_read ESP_ERR_TIMEOUT (attempt %d/%d)", attempt + 1, kMaxTimeoutRetries);
-            vTaskDelay(1);
+            if (attempt + 1 < kMaxTimeoutRetries)
+            {
+                const TickType_t delayTicks = (attempt < 3) ? 1 : ((slowRetryDelay > 0) ? slowRetryDelay : 1);
+                vTaskDelay(delayTicks);
+            }
             continue;
         }
         ESP_LOGE(TAG, "adc_oneshot_read ADC%d: %d", (int)adc_num, err);
